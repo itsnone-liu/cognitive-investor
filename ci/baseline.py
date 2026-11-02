@@ -18,7 +18,7 @@ from __future__ import annotations
 
 from datetime import datetime
 
-from ci.app import App
+from ci.app import App, execute_pending
 from ci.broker.paper import OrderRequest
 
 BASELINE_ACCOUNT = "baseline-v1"
@@ -50,6 +50,8 @@ def run(app: App, trade_date: str, *, dry_run: bool = False) -> dict:
     """跑一次基线调仓。返回动作明细。"""
     ensure(app)
     acct = BASELINE_ACCOUNT
+    # 先结算当日（按当日开盘价执行到期订单），再决定下一步调仓
+    settle = execute_pending(app, trade_date, account_id=acct)
     state = app.broker.state(acct)
     cash = state["cash"]
     positions = {p["code"]: p for p in state["positions"]}
@@ -129,7 +131,7 @@ def run(app: App, trade_date: str, *, dry_run: bool = False) -> dict:
             slots -= 1
 
     return {"account": acct, "trade_date": trade_date, "params": PARAMS,
-            "diagnostics": diag, "actions": actions,
+            "settlement": settle, "diagnostics": diag, "actions": actions,
             "generated_at": datetime.now().isoformat(timespec="seconds")}
 
 

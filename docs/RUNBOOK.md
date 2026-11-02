@@ -8,6 +8,7 @@
 | `ci-data-refresh`（每日数据刷新） | 本机 | 同上 | `ci-data-refresh.timer`（Mon-Fri 21:00） |
 | Agent（盘前/盘后） | 汤圆 100.93.62.110 | `/opt/cognitive-investor` | `ci-pre.timer`(08:10) / `ci-post.timer`(18:30) |
 | 看门狗 | 汤圆 | 同上 | `ci-watch-pre.timer`(09:00) / `ci-watch-post.timer`(19:30) |
+| 机械基线账户 | 汤圆 | 同上 | `ci-baseline.timer`(18:45) |
 | Agent 数据 | 汤圆 | `/var/lib/ci-data` | — |
 
 敏感配置：
@@ -76,6 +77,15 @@ journalctl -u ci-gateway -n 50 --no-pager
 
 注意 `tick` 发现当天已 `done` 会跳过；要强制重跑用 `--force`（`tick` 内部命令）。
 
+## 两个账户
+
+| 账户 | 谁在管 | 用途 |
+|---|---|---|
+| `alpha` | Agent（模型） | 实验主体 |
+| `baseline-v1` | 固定代码规则 | 对照：机械动量 top-5，MA60 破位退出 |
+
+基线参数冻结在 `ci/baseline.py:PARAMS`。**改参数 = 换基线**，必须新开账户并写进 CHANGELOG。
+
 ## 告警
 
 任务未按时完成时，看门狗写 `/var/lib/ci-data/alerts.log` 并让 systemd 单元返回非零：
@@ -112,6 +122,7 @@ rsync -az --exclude '.git' --exclude 'var' --exclude '__pycache__' \
 | 21:00 | 本机 | `ci-data-refresh`：capital-observer + 东财板块资金流 |
 | 18:30 | 汤圆 | `ci-post`：按当日开盘价执行到期订单 → 结算 NAV → 复盘 → 核查预期 |
 | 09:00 | 汤圆 | `ci-watch-pre`：检查盘前任务是否完成，缺失则写 `alerts.log` 并标红 |
+| 18:45 | 汤圆 | `ci-baseline`：基线账户结算 + 机械调仓（不经模型） |
 | 19:30 | 汤圆 | `ci-watch-post`：检查盘后任务是否完成 |
 
 注：18:30 的盘后任务使用的是当日已落地的数据；若 TDX 尚未同步，Agent 会被

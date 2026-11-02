@@ -69,7 +69,7 @@ def ensure_account(app: App, initial_cash: float | None = None) -> None:
         pass  # 已存在
 
 
-def execute_pending(app: App, trade_date: str) -> dict:
+def execute_pending(app: App, trade_date: str, account_id: str | None = None) -> dict:
     """在该交易日开盘执行待执行订单，然后收盘结算。
 
     行情通过网关获取（本机或远程都一样），不直接读本地文件——
@@ -87,18 +87,19 @@ def execute_pending(app: App, trade_date: str) -> dict:
     def get_meta(code: str) -> dict:
         return app.meta(code)
 
+    acct = account_id or app.account_id
     marks = {}
-    for p in app.broker.positions(app.account_id):
+    for p in app.broker.positions(acct):
         bar = get_bar(p["code"], trade_date)
         if bar:
             marks[p["code"]] = bar["close"]
 
-    res = app.broker.execute(app.account_id, trade_date, get_bar, prev_close,
+    res = app.broker.execute(acct, trade_date, get_bar, prev_close,
                              get_meta=get_meta, marks=marks)
     closes = {}
-    for code in {p["code"] for p in app.broker.positions(app.account_id)}:
+    for code in {p["code"] for p in app.broker.positions(acct)}:
         bar = get_bar(code, trade_date)
         if bar:
             closes[code] = bar["close"]
-    settle = app.broker.settle(app.account_id, trade_date, closes)
+    settle = app.broker.settle(acct, trade_date, closes)
     return {"execution": res, "settlement": settle}
