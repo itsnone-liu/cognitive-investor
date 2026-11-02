@@ -49,6 +49,12 @@ def main(argv: list[str] | None = None) -> int:
     ex = sub.add_parser("exec-orders", help="单独执行某交易日的待执行订单")
     ex.add_argument("--date", required=True)
 
+    tk = sub.add_parser("tick", help="调度器入口：到点执行某个阶段（幂等，非交易日跳过）")
+    tk.add_argument("--stage", required=True, choices=("pre_market", "post_market"))
+    tk.add_argument("--force", action="store_true", help="当天已完成也重跑")
+
+    sub.add_parser("status", help="汇总：账户/数据/最近运行/认识演化")
+
     args = parser.parse_args(argv)
     app = build(args.config)
 
@@ -125,7 +131,61 @@ def main(argv: list[str] | None = None) -> int:
                               task_text=text, freshness=freshness, resume=False))
         return 0
 
+    if args.cmd == "tick":
+        return _tick(app, args.stage, force=args.force)
+
+    if args.cmd == "status":
+        _print(_status(app))
+        return 0
+
     return 2
+
+
+def _tick(app: App, stage: str, *, force: bool = False) -> int:
+    """调度入口：只在交易日执行；同一交易日同一阶段默认只跑一次。"""
+    today = date.today().isoformat()
+    try:
+        days = app.gateway.trading_days(today, today).get("days") or []
+    except Exception as exc:  # noqa: BLE001
+        print(json.dumps({"ok": False, "reason": f"取交易日历失败: {exc}"}, ensure_ascii=False))
+        return 3
+    if not days:
+        print(json.dumps({"ok": True, "skipped": True, "reason": "非交易日"}, ensure_ascii=False))
+        return 0
+
+    done = app.runner.db.execute(
+        "SELECT id, status, finished_at FROM runs WHERE task_type=? AND trade_date=?"
+        " AND status='done' ORDER BY started_at DESC LIMIT 1", (stage, today)).fetchone()
+    if done and not force:
+        print(json.dumps({"ok": True, "skipped": True,
+                          "reason": f"今日已完成（run {done['id']} {done['finished_at']}）"},
+                         ensure_ascii=False))
+        return 0
+
+    argv = [stage, "--date", today]
+    if stage == "post_market":
+        argv.append("--skip-execute")
+    return main(list(argv))
+
+
+def _status(app: App) -> dict:
+    try:
+        fresh = app.gateway.health()
+    except Exception as exc:  # noqa: BLE001
+        fresh = {"error": str(exc)}
+    try:
+        st = app.broker.state(app.account_id)
+    except Exception as exc:  # noqa: BLE001
+        st = {"error": str(exc)}
+    return {
+        "account": st,
+        "data": fresh,
+        "runs": app.runner.runs(limit=8),
+        "active_problems": app.cognition.problems(status="open", limit=5),
+        "framework_nodes": len(app.cognition.nodes("active")),
+        "recent_evolution": app.cognition.evolution(limit=5),
+        "models": app.router.health(),
+    }
 
 
 def _safe_freshness(app: App) -> dict:
