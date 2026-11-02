@@ -57,6 +57,9 @@ def main(argv: list[str] | None = None) -> int:
     sub.add_parser("status", help="汇总：账户/数据/最近运行/认识演化")
     sub.add_parser("usage", help="当日模型用量与切换统计")
 
+    wd = sub.add_parser("watchdog", help="看门狗：检查当日任务是否按时完成，缺失则告警")
+    wd.add_argument("--stage", required=True, choices=("pre_market", "post_market"))
+
     rp = sub.add_parser("report", help="生成实验日报")
     rp.add_argument("--date", default=None)
 
@@ -157,6 +160,9 @@ def main(argv: list[str] | None = None) -> int:
         _print(app.router.audit.daily_usage())
         return 0
 
+    if args.cmd == "watchdog":
+        return _watchdog(app, args.stage)
+
     if args.cmd == "report":
         from ci.reports.daily import build_daily_report
         out = build_daily_report(app, args.date or date.today().isoformat())
@@ -175,6 +181,42 @@ def main(argv: list[str] | None = None) -> int:
         return _resume_test(app, args.date or date.today().isoformat())
 
     return 2
+
+
+def _watchdog(app: App, stage: str) -> int:
+    """到点检查当日任务是否真的完成。缺了就写告警并返回非零，让 systemd 标红。"""
+    today = date.today().isoformat()
+    try:
+        days = app.gateway.trading_days(today, today).get("days") or []
+    except Exception as exc:  # noqa: BLE001
+        _alert(app, stage, today, f"交易日历查询失败: {exc}")
+        return 2
+    if not days:
+        print(json.dumps({"ok": True, "skipped": "非交易日"}, ensure_ascii=False))
+        return 0
+    row = app.runner.db.execute(
+        "SELECT id,status,finished_at FROM runs WHERE task_type=? AND trade_date=?"
+        " AND status='done' ORDER BY started_at DESC LIMIT 1", (stage, today)).fetchone()
+    if row:
+        print(json.dumps({"ok": True, "stage": stage, "run": row["id"],
+                          "finished_at": row["finished_at"]}, ensure_ascii=False))
+        return 0
+    last = app.runner.runs(limit=1)
+    detail = (f"当日 {stage} 未完成。最近一次运行: "
+              f"{last[0]['task_type']}/{last[0]['status']}" if last else "无任何运行记录")
+    _alert(app, stage, today, detail)
+    return 2
+
+
+def _alert(app: App, stage: str, day: str, detail: str) -> None:
+    path = app.cfg.data_root / "alerts.log"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with open(path, "a", encoding="utf-8") as fh:
+        fh.write(json.dumps({"ts": datetime.now().isoformat(timespec="seconds"),
+                             "stage": stage, "trade_date": day, "detail": detail},
+                            ensure_ascii=False) + "\n")
+    print(json.dumps({"ok": False, "stage": stage, "detail": detail,
+                      "logged_to": str(path)}, ensure_ascii=False))
 
 
 def _failover_test(app: App, mode: str) -> int:
