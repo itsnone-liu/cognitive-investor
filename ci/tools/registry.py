@@ -76,6 +76,7 @@ class ToolBox:
         h["market_quotes"] = lambda codes: self.gw.quotes(_as_list(codes))
         h["market_universe"] = lambda market=None, kind="stock": self.gw.universe(market, kind)
         h["market_calendar"] = lambda start=None, end=None: self.gw.trading_days(start, end)
+        h["market_screen"] = self._market_screen
         h["capital_coverage"] = lambda: self.gw.capital_coverage()
         h["capital_facts"] = lambda metric=None, subject=None, start=None, end=None, \
             as_of=None, limit=500: self.gw.capital_facts(
@@ -121,6 +122,17 @@ class ToolBox:
     def _problem_update(self, problem_id: str, **fields) -> dict:
         self.cog.update_problem(problem_id, **fields)
         return {"updated": problem_id}
+
+    def _market_screen(self, min_amount_yi: float = 0.5, limit: int = 40,
+                       require_monthly_bull: bool = False, sort_by: str = "composite",
+                       market: str | None = None, exclude_st: bool = True,
+                       min_price: float = 2.0, max_price: float | None = None) -> dict:
+        return self.gw.screen(
+            min_amount_yi=min_amount_yi, limit=limit,
+            require_monthly_bull="1" if require_monthly_bull else "0",
+            sort_by=sort_by, market=market,
+            exclude_st="1" if exclude_st else "0",
+            min_price=min_price, max_price=max_price)
 
     def _framework(self) -> dict:
         return {
@@ -186,6 +198,14 @@ SCHEMAS = [
             {"market": {"type": "string", "enum": ["sh", "sz", "bj"]},
              "kind": {"type": "string", "enum": ["stock", "index"]}}),
     _schema("market_calendar", "获取交易日列表", {"start": S, "end": S}),
+    _schema("market_screen",
+            "候选筛选：把全市场压成候选表（机械过滤，非买入建议）。返回价格/成交额/周月均线多头/"
+            "回撤/量比等特征，用于你自己判断",
+            {"min_amount_yi": {"type": "number", "description": "20日日均成交额下限（亿元）"},
+             "limit": I, "require_monthly_bull": B,
+             "sort_by": {"type": "string", "description": "排序字段，默认 composite"},
+             "market": {"type": "string", "enum": ["sh", "sz", "bj"]},
+             "exclude_st": B, "min_price": N, "max_price": N}),
     _schema("capital_coverage", "资金面数据覆盖面与最新日期（含是否过期）", {}),
     _schema("capital_facts", "查询资金面事实（ETF 份额/两融/申万资金流等，带 PIT 字段）",
             {"metric": S, "subject": S, "start": S, "end": S,

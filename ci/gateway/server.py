@@ -16,7 +16,7 @@ from urllib.parse import parse_qs, urlparse
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
 
-from ci.gateway import capobs, decision, tdx  # noqa: E402
+from ci.gateway import capobs, decision, screen, tdx  # noqa: E402
 
 BIND = os.environ.get("CI_GATEWAY_BIND", "100.94.254.42")
 PORT = int(os.environ.get("CI_GATEWAY_PORT", "8770"))
@@ -109,6 +109,22 @@ class Handler(BaseHTTPRequestHandler):
                     "kind": q.get("kind", "stock"),
                     "source": "tdx vipdoc lday",
                     "as_of": datetime.now().isoformat(timespec="seconds")}
+
+        if path == "/market/screen":
+            def num(k, default):
+                v = q.get(k)
+                return float(v) if v not in (None, "") else default
+
+            return screen.screen(
+                min_amount_yi=num("min_amount_yi", 0.5),
+                min_bars=int(num("min_bars", 250)),
+                exclude_st=(q.get("exclude_st", "1") != "0"),
+                min_price=num("min_price", 2.0),
+                max_price=(num("max_price", 0) or None),
+                require_monthly_bull=(q.get("require_monthly_bull") == "1"),
+                sort_by=q.get("sort_by", "composite"),
+                limit=int(num("limit", 60)),
+                market=q.get("market") or None)
 
         if path == "/market/days":
             days = tdx.trading_days(q.get("start"), q.get("end"))

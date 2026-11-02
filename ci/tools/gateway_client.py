@@ -52,6 +52,9 @@ class GatewayClient:
     def universe(self, market: str | None = None, kind: str = "stock") -> dict:
         return self._get("/market/universe", {"market": market, "kind": kind})
 
+    def screen(self, **params) -> dict:
+        return self._get("/market/screen", params)
+
     def trading_days(self, start: str | None = None, end: str | None = None) -> dict:
         return self._get("/market/days", {"start": start, "end": end})
 
