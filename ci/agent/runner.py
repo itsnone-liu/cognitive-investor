@@ -132,8 +132,10 @@ class AgentRunner:
                  run_id))
 
     def _find_open_run(self, task_type: str, trade_date: str) -> sqlite3.Row | None:
+        # step_limit 也算"未完成"，可以续跑；done/error 不续跑。
         return self.db.execute(
-            "SELECT * FROM runs WHERE task_type=? AND trade_date=? AND status='running'"
+            "SELECT * FROM runs WHERE task_type=? AND trade_date=?"
+            " AND status IN ('running','step_limit')"
             " ORDER BY started_at DESC LIMIT 1", (task_type, trade_date)).fetchone()
 
     def _write_transcript(self, run_id: str, messages: list[dict]) -> None:

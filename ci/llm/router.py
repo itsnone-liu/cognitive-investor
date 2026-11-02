@@ -205,7 +205,9 @@ class ModelRouter:
 def _looks_model_capability(body: str) -> bool:
     low = (body or "").lower()
     keys = ("not support", "unsupported", "does not support", "tool_choice",
-            "function calling", "tools is not", "invalid model", "model not found")
+            "function calling", "tools is not", "invalid model", "model not found",
+            "model_not_found", "does not exist", "no permission", "not authorized",
+            "not available", "invalid_api_key", "unknown model")
     return any(k in low for k in keys)
 
 

@@ -54,6 +54,18 @@ def main(argv: list[str] | None = None) -> int:
     tk.add_argument("--force", action="store_true", help="当天已完成也重跑")
 
     sub.add_parser("status", help="汇总：账户/数据/最近运行/认识演化")
+    sub.add_parser("usage", help="当日模型用量与切换统计")
+
+    rp = sub.add_parser("report", help="生成实验日报")
+    rp.add_argument("--date", default=None)
+
+    ev = sub.add_parser("evaluate", help="阶段性评价：投资/认知/运行")
+
+    fo = sub.add_parser("failover-test", help="故障注入：验证分层 fallback 真实生效")
+    fo.add_argument("--mode", default="network", choices=("network", "auth", "bad_request"))
+
+    rs2 = sub.add_parser("resume-test", help="崩溃续跑：跑到一半中断，再续跑验证检查点")
+    rs2.add_argument("--date", default=None)
 
     args = parser.parse_args(argv)
     app = build(args.config)
@@ -89,7 +101,7 @@ def main(argv: list[str] | None = None) -> int:
         _print(execute_pending(app, args.date))
         return 0
 
-    today = args.date or date.today().isoformat()
+    today = getattr(args, "date", None) or date.today().isoformat()
 
     if args.cmd == "pre-market":
         ensure_account(app)
@@ -138,7 +150,99 @@ def main(argv: list[str] | None = None) -> int:
         _print(_status(app))
         return 0
 
+    if args.cmd == "usage":
+        _print(app.router.audit.daily_usage())
+        return 0
+
+    if args.cmd == "report":
+        from ci.reports.daily import build_daily_report
+        out = build_daily_report(app, args.date or date.today().isoformat())
+        _print({"report": out})
+        return 0
+
+    if args.cmd == "evaluate":
+        from ci.reports.daily import evaluation_summary
+        _print(evaluation_summary(app))
+        return 0
+
+    if args.cmd == "failover-test":
+        return _failover_test(app, args.mode)
+
+    if args.cmd == "resume-test":
+        return _resume_test(app, args.date or date.today().isoformat())
+
     return 2
+
+
+def _failover_test(app: App, mode: str) -> int:
+    """在真实网络上验证：第一层坏掉时，请求能否切到下一层。
+
+    做法：构造一个"故意坏的"目标插到队首，其余沿用生产配置。
+    不改动生产配置，不影响当天正常任务。
+    """
+    from ci.config import ModelTarget, RouterConfig
+    from ci.llm.router import ModelRouter
+
+    if mode == "network":
+        bad = ModelTarget(name="INJECTED-bad-host", provider="test",
+                          base_url="http://127.0.0.1:9/v1", model="nope",
+                          api_key_env="CI_NOPE", api_key="x", timeout_s=3)
+    elif mode == "auth":
+        bad = ModelTarget(name="INJECTED-bad-key", provider="test",
+                          base_url=app.cfg.router.targets[0].base_url,
+                          model=app.cfg.router.targets[0].model,
+                          api_key_env="CI_NOPE", api_key="sk-invalid-key-for-test",
+                          timeout_s=30)
+    else:
+        bad = ModelTarget(name="INJECTED-bad-model", provider="test",
+                          base_url=app.cfg.router.targets[0].base_url,
+                          model="model-that-does-not-exist-xyz",
+                          api_key_env=app.cfg.router.targets[0].api_key_env,
+                          api_key=app.cfg.router.targets[0].api_key, timeout_s=30)
+
+    cfg = RouterConfig(targets=[bad] + app.cfg.router.targets,
+                       max_attempts_per_target=1, backoff_base_s=0.5,
+                       rate_limit_wait_s=5.0)
+    tmp = ModelRouter(cfg, app.cfg.data_root / "audit" / "failover-test")
+    try:
+        comp, records = tmp.complete(
+            [{"role": "user", "content": "只回复两个字：收到"}], task_id="failover-test",
+            step=mode, max_tokens=64)
+    except Exception as exc:  # noqa: BLE001
+        _print({"ok": False, "mode": mode, "error": str(exc),
+                "note": "所有层均失败——这本身也是正确行为（宁失败不编造）"})
+        return 1
+
+    chain = [{"target": r.target, "tier": r.tier, "ok": r.ok,
+              "error_kind": r.error_kind or None} for r in records]
+    fell_back = any(r.target == "INJECTED-bad-" + ("host" if mode == "network"
+                                                   else "key" if mode == "auth" else "model")
+                    for r in records)
+    _print({"ok": True, "mode": mode, "answer": comp.text.strip()[:50],
+            "served_by": comp.model, "chain": chain,
+            "fallback_triggered": fell_back})
+    return 0 if fell_back else 1
+
+
+def _resume_test(app: App, trade_date: str) -> int:
+    """先用极小步数跑一半，再以正常步数续跑，验证检查点能接上。"""
+    from ci.agent.runner import AgentRunner
+
+    fresh = app.gateway.health()
+    task = ("## 续跑测试\n请依次调用 market_freshness 和 capital_coverage 两个工具，"
+            "各自记录一行结论，最后用一句话总结。")
+    short = AgentRunner(app.cfg, app.router, app.cognition, app.toolbox, max_steps=1)
+    r1 = short.run(task_type="resume_test", trade_date=trade_date, task_text=task,
+                   freshness=fresh, resume=False)
+    full = AgentRunner(app.cfg, app.router, app.cognition, app.toolbox, max_steps=12)
+    r2 = full.run(task_type="resume_test", trade_date=trade_date, task_text=task,
+                  freshness=fresh, resume=True)
+    _print({"first_run": {"status": r1["status"], "steps": r1["steps"]},
+            "resumed_run": {"status": r2["status"], "steps": r2["steps"],
+                            "run_id": r2["run_id"]},
+            "same_run": r1["run_id"] == r2["run_id"],
+            "ok": r2["status"] == "done"})
+    return 0 if r2["status"] == "done" else 1
 
 
 def _tick(app: App, stage: str, *, force: bool = False) -> int:
@@ -164,7 +268,8 @@ def _tick(app: App, stage: str, *, force: bool = False) -> int:
 
     # post_market 也要执行 execute_pending：此时当日 pending 已由 pre_market 处理完，
     # 这里主要作用是结算 NAV（幂等，不会重复成交）。
-    return main([stage, "--date", today])
+    cmd = {"pre_market": "pre-market", "post_market": "post-market"}[stage]
+    return main([cmd, "--date", today])
 
 
 def _status(app: App) -> dict:

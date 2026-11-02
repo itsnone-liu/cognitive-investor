@@ -1,0 +1,106 @@
+# 运维手册
+
+## 部署拓扑
+
+| 组件 | 主机 | 位置 | 守护 |
+|---|---|---|---|
+| `ci-gateway`（只读数据网关） | 本机 100.94.254.42 | `/root/project/workspace/cognitive-investor` | `ci-gateway.service` |
+| `ci-data-refresh`（每日数据刷新） | 本机 | 同上 | `ci-data-refresh.timer`（Mon-Fri 21:00） |
+| Agent（盘前/盘后） | 汤圆 100.93.62.110 | `/opt/cognitive-investor` | `ci-pre.timer`(08:10) / `ci-post.timer`(18:30) |
+| Agent 数据 | 汤圆 | `/var/lib/ci-data` | — |
+
+敏感配置：
+
+- 本机 `/etc/cognitive-investor/gateway.env`（600，网关 token 与数据源路径）
+- 汤圆 `/etc/cognitive-investor/agent.env`（640 root:investor，模型 key 与网关 token）
+
+## 日常检查
+
+```bash
+# 本机
+systemctl status ci-gateway
+systemctl list-timers ci-data-refresh.timer
+curl -s -H "X-CI-Token: $(cat /etc/cognitive-investor/gateway.token)" \
+  http://100.94.254.42:8770/health | python3 -m json.tool
+
+# 汤圆
+systemctl list-timers ci-pre.timer ci-post.timer
+journalctl -u ci-pre.service -n 50 --no-pager
+journalctl -u ci-post.service -n 50 --no-pager
+sudo -u investor bash -lc 'cd /opt/cognitive-investor && set -a && \
+  . /etc/cognitive-investor/agent.env && set +a && ./.venv/bin/python -m ci.cli status'
+```
+
+## 常见故障
+
+### 数据过期
+
+```bash
+cd /root/project/workspace/cognitive-investor
+python3 scripts/refresh_data.py 45        # 补齐 capital-observer + 东财资金流
+python3 /root/project/workspace/a-share-clean/sync_vipdoc_daily.py --tdx-dir /root/tdx_data/vipdoc
+```
+
+判断标准：`/health` 里 `market.index_last_date` 应为最近交易日；
+`capital_data_through` 落后超过 3 天要告警。`margin_fin_balance` 天然滞后 1 个交易日。
+
+### 网关不可达
+
+```bash
+systemctl restart ci-gateway
+journalctl -u ci-gateway -n 50 --no-pager
+```
+
+注意：网关绑定 tailscale IP。Tailscale 掉线时服务本身没问题但不可达。
+
+### 模型全部失败
+
+`ci.cli health` 看熔断状态；`failover-test` 验证切层。
+若三层全挂，Agent 会显式失败（不会编造），当日任务在下次 tick 时自动重试
+（`runs` 表里 status 为 `step_limit`/`running` 会续跑）。
+
+### 任务中途被杀
+
+检查点每步落盘。重跑同一 `trade_date` 的同一 `task_type` 会从断点继续：
+
+```bash
+./.venv/bin/python -m ci.cli resume-test    # 验证续跑机制本身
+```
+
+### 想重跑某天
+
+```bash
+./.venv/bin/python -m ci.cli post-market --date 2026-11-03
+```
+
+注意 `tick` 发现当天已 `done` 会跳过；要强制重跑用 `--force`（`tick` 内部命令）。
+
+## 变更纪律
+
+- 改 `config/default.yaml` 的模型/费率/仓位上限 = 改实验条件，需记录生效时间。
+- 改 `ci/broker/` 或 `ci/cognition/` 的判定规则会影响历史可比性，必须写进 `docs/CHANGELOG.md`。
+- 部署：本机改完 `rsync` 到汤圆并 `chown -R investor:investor`，然后
+
+```bash
+rsync -az --exclude '.git' --exclude 'var' --exclude '__pycache__' \
+  -e "ssh -i /root/.ssh/id_ed25519" ./ root@199.68.217.229:/opt/cognitive-investor/
+```
+
+## 资源限额
+
+- 汤圆：2 vCPU / 可用内存约 2.7G，与 `thesis-web` 共用。Agent 服务 `MemoryMax=1200M`，`Nice=10`。
+- 本机网关：`MemoryMax=512M`。
+- 单次任务最多 30 步（`agent.max_steps`），最多 40 次模型调用（`router.max_total_calls_per_task`）。
+
+## 每日时间线（Asia/Shanghai）
+
+| 时间 | 主机 | 动作 |
+|---|---|---|
+| 08:10 | 汤圆 | `ci-pre`：执行到期订单（开盘价）→ 盘前研究 → 封存决策 → 提交次日订单 |
+| 15:00 | — | 收盘 |
+| 18:00 后 | 本机 | TDX 日线同步（既有 cron） |
+| 21:00 | 本机 | `ci-data-refresh`：capital-observer + 东财板块资金流 |
+| 18:30 | 汤圆 | `ci-post`：结算 NAV → 复盘 → 核查预期 → 必要时开问题 |
+
+注：18:30 的盘后任务使用的是当日已落地的数据；若 TDX 尚未同步，Agent 会被
+`market_freshness` 提示数据未更新并据此降级判断。
