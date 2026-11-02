@@ -248,6 +248,16 @@ def _resume_test(app: App, trade_date: str) -> int:
 def _tick(app: App, stage: str, *, force: bool = False) -> int:
     """调度入口：只在交易日执行；同一交易日同一阶段默认只跑一次。"""
     today = date.today().isoformat()
+
+    # 网关不可达时不要跑模型：拿不到任何行情，模型只能编。
+    try:
+        app.gateway.health()
+    except Exception as exc:  # noqa: BLE001
+        print(json.dumps({"ok": False, "aborted": True,
+                          "reason": f"数据网关不可达，拒绝在无数据条件下做投资判断: {exc}"},
+                         ensure_ascii=False))
+        return 3
+
     try:
         days = app.gateway.trading_days(today, today).get("days") or []
     except Exception as exc:  # noqa: BLE001
