@@ -65,6 +65,10 @@ def main(argv: list[str] | None = None) -> int:
 
     ev = sub.add_parser("evaluate", help="阶段性评价：投资/认知/运行")
 
+    bl = sub.add_parser("baseline-run", help="机械基线账户调仓（对照用，不经模型）")
+    bl.add_argument("--date", default=None)
+    bl.add_argument("--dry-run", action="store_true")
+
     fo = sub.add_parser("failover-test", help="故障注入：验证分层 fallback 真实生效")
     fo.add_argument("--mode", default="network", choices=("network", "auth", "bad_request"))
 
@@ -167,6 +171,12 @@ def main(argv: list[str] | None = None) -> int:
         from ci.reports.daily import build_daily_report
         out = build_daily_report(app, args.date or date.today().isoformat())
         _print({"report": out})
+        return 0
+
+    if args.cmd == "baseline-run":
+        from ci import baseline
+        _print(baseline.run(app, args.date or date.today().isoformat(),
+                            dry_run=args.dry_run))
         return 0
 
     if args.cmd == "evaluate":

@@ -143,6 +143,32 @@ def _stale_nodes(cog, trade_date: str, days: int = 90) -> list[str]:
     return out
 
 
+def _account_perf(app: App, account_id: str, initial: float) -> dict:
+    try:
+        series = app.broker.nav_series(account_id, limit=250)
+    except Exception:  # noqa: BLE001
+        return {"exists": False}
+    return {
+        "exists": bool(series),
+        "days": len(series),
+        "latest_nav": series[-1]["nav"] if series else initial,
+        "return": round(series[-1]["nav"] / initial - 1, 6) if series else 0.0,
+        "max_drawdown": round(max((r["drawdown"] for r in series), default=0.0), 6),
+    }
+
+
+def index_reference(app: App, code: str = "sh000300", lookback: int = 60) -> dict:
+    """市场参照：宽基指数同期涨幅（账户起点越低，越要按同期比）。"""
+    try:
+        bars = app.gateway.bars(code, limit=lookback).get("bars") or []
+    except Exception as exc:  # noqa: BLE001
+        return {"error": str(exc)}
+    if len(bars) < 2:
+        return {"error": "无数据"}
+    return {"code": code, "from": bars[0]["date"], "to": bars[-1]["date"],
+            "return": round(bars[-1]["close"] / bars[0]["close"] - 1, 6)}
+
+
 def evaluation_summary(app: App, limit: int = 60) -> dict:
     """阶段性评价：投资表现 + 认知活跃度 + 运行可靠性。"""
     series = app.broker.nav_series(app.account_id, limit=limit)
@@ -156,7 +182,12 @@ def evaluation_summary(app: App, limit: int = 60) -> dict:
     fills = app.broker._conn.execute(
         "SELECT COUNT(*) c, SUM(commission+stamp_duty+transfer_fee+slippage_cost) s"
         " FROM fills WHERE account_id=?", (app.account_id,)).fetchone()
+    from ci.baseline import BASELINE_ACCOUNT, BASELINE_CASH
+
     return {
+        "alpha_account": _account_perf(app, app.account_id, initial),
+        "baseline_account": _account_perf(app, BASELINE_ACCOUNT, BASELINE_CASH),
+        "index_reference": index_reference(app),
         "days": len(series),
         "start_nav": navs[0] if navs else initial,
         "latest_nav": navs[-1] if navs else initial,

@@ -22,6 +22,7 @@ from ci.config import BrokerConfig
 from ci.gateway.meta import board_of, price_limit_pct
 
 BarFn = Callable[[str, str], dict | None]
+MAX_CARRY_DAYS = 5
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS accounts(
@@ -175,13 +176,22 @@ class Broker:
                 get_meta: Callable[[str], dict] | None = None,
                 marks: dict[str, float] | None = None) -> dict:
         """在该交易日开盘执行 pending 订单。可重复调用（幂等）。"""
+        # trade_date <= 当日：节假日/停牌顺延到下一个真正有行情的交易日，
+        # 超过 MAX_CARRY_DAYS 仍未成交则作废（不允许订单无限期挂着）。
         pending = self._conn.execute(
-            "SELECT * FROM orders WHERE account_id=? AND trade_date=? AND status='pending'"
+            "SELECT * FROM orders WHERE account_id=? AND status='pending' AND trade_date<=?"
             " ORDER BY CASE side WHEN 'sell' THEN 0 ELSE 1 END, created_at",
             (account_id, trade_date)).fetchall()
 
         results = []
         for od in pending:
+            carried = _days_between(od["trade_date"], trade_date)
+            if carried > MAX_CARRY_DAYS:
+                self._set_status(od["id"], "expired",
+                                 f"超过 {MAX_CARRY_DAYS} 天未获得成交机会（顺延 {carried} 天）")
+                results.append({"order_id": od["id"], "status": "expired",
+                                "reason": "carry timeout"})
+                continue
             already = self._conn.execute(
                 "SELECT 1 FROM fills WHERE order_id=?", (od["id"],)).fetchone()
             if already:
@@ -419,6 +429,16 @@ def _now() -> str:
 
 def _is_tradable_date(trade_date: str, today: str) -> bool:
     return trade_date >= today
+
+
+def _days_between(a: str, b: str) -> int:
+    try:
+        from datetime import date
+        da = date.fromisoformat(str(a)[:10])
+        db = date.fromisoformat(str(b)[:10])
+        return (db - da).days
+    except ValueError:
+        return 0
 
 
 def _now_same_day(today: str) -> str:

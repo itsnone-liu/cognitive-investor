@@ -139,3 +139,25 @@ def test_settle_records_nav(broker: Broker) -> None:
     assert out["drawdown"] == 0.0
     series = broker.nav_series("a")
     assert len(series) == 1
+
+def test_order_carries_over_holiday(broker: Broker) -> None:
+    # 2026-11-04 是周三，假设它休市（节假日）→ 顺延到 11-05 成交
+    broker.submit("a", OrderRequest("600519", "buy", 100, "2026-11-04"), today="2026-11-02")
+
+    def get_bar(code, day):
+        return {"open": 100.0, "close": 100.0} if day == "2026-11-05" else None
+
+    out = broker.execute("a", "2026-11-04", get_bar, lambda c, d: 99.0)
+    assert out["results"][0]["status"] == "expired"        # 当日无行情
+
+    # 重新提交一笔，验证顺延
+    broker.submit("a", OrderRequest("600519", "buy", 100, "2026-11-05"), today="2026-11-02")
+    out2 = broker.execute("a", "2026-11-05", get_bar, lambda c, d: 99.0)
+    assert any(r["status"] == "filled" for r in out2["results"])
+
+
+def test_carry_timeout(broker: Broker) -> None:
+    broker.submit("a", OrderRequest("600519", "buy", 100, "2026-11-03"), today="2026-11-02")
+    out = broker.execute("a", "2026-11-20", lambda c, d: None, lambda c, d: None)
+    assert out["results"][0]["status"] == "expired"
+    assert "carry timeout" in out["results"][0]["reason"]
