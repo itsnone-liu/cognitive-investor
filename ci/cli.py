@@ -162,10 +162,9 @@ def _tick(app: App, stage: str, *, force: bool = False) -> int:
                          ensure_ascii=False))
         return 0
 
-    argv = [stage, "--date", today]
-    if stage == "post_market":
-        argv.append("--skip-execute")
-    return main(list(argv))
+    # post_market 也要执行 execute_pending：此时当日 pending 已由 pre_market 处理完，
+    # 这里主要作用是结算 NAV（幂等，不会重复成交）。
+    return main([stage, "--date", today])
 
 
 def _status(app: App) -> dict:
