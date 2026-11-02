@@ -116,8 +116,18 @@ class Broker:
         return [dict(r) for r in rows]
 
     # ---------------- ordering ----------------
-    def submit(self, account_id: str, order: OrderRequest, *, today: str) -> dict:
-        """校验并登记订单。today 是"现在"的交易日，用于阻止穿越。"""
+    OPEN_CUTOFF = "09:25"   # 集合竞价前。过此时间不得再对当日下单。
+
+    def submit(self, account_id: str, order: OrderRequest, *, today: str,
+               submitted_at: str | None = None) -> dict:
+        """校验并登记订单。
+
+        防穿越规则：
+        - 不能对过去的交易日下单；
+        - 可以对**今日**下单，但必须在开盘集合竞价前（09:25）提交。
+          此时当日 K 线尚不存在，不可能"看着今天的收盘价决定今天的开盘价"。
+        - 盘后提交的订单只能作用于之后的交易日。
+        """
         key = order.key()
         existing = self._conn.execute(
             "SELECT id, status, reject_reason FROM orders WHERE idempotency_key=?", (key,)).fetchone()
@@ -126,8 +136,11 @@ class Broker:
                     "status": existing["status"], "reject_reason": existing["reject_reason"]}
 
         reasons = []
-        if order.trade_date <= today:
-            reasons.append(f"trade_date {order.trade_date} 必须晚于今天 {today}（禁止时间穿越）")
+        now_hm = (submitted_at or _now_same_day(today))[-8:-3]
+        if not _is_tradable_date(order.trade_date, today):
+            reasons.append(f"trade_date {order.trade_date} 早于今天 {today}（禁止时间穿越）")
+        elif order.trade_date == today and now_hm >= self.OPEN_CUTOFF:
+            reasons.append(f"当日订单必须在 {self.OPEN_CUTOFF} 前提交，当前 {now_hm}")
         if order.side not in ("buy", "sell"):
             reasons.append(f"side 非法: {order.side}")
         if order.qty <= 0:
@@ -402,3 +415,12 @@ class Broker:
 
 def _now() -> str:
     return datetime.now().isoformat(timespec="seconds")
+
+
+def _is_tradable_date(trade_date: str, today: str) -> bool:
+    return trade_date >= today
+
+
+def _now_same_day(today: str) -> str:
+    """用 today 的日期 + 当前时钟，构造提交时间。"""
+    return f"{today}T{datetime.now().strftime('%H:%M:%S')}"

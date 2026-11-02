@@ -41,7 +41,8 @@ def main(argv: list[str] | None = None) -> int:
 
     po = sub.add_parser("post-market", help="盘后任务")
     po.add_argument("--date", default=None)
-    po.add_argument("--skip-execute", action="store_true")
+    po.add_argument("--skip-execute", action="store_true",
+                    help="跳过成交与结算（仅做复盘）")
 
     rs = sub.add_parser("research", help="专题研究")
     rs.add_argument("--problem", required=True)
@@ -106,9 +107,11 @@ def main(argv: list[str] | None = None) -> int:
     if args.cmd == "pre-market":
         ensure_account(app)
         freshness = _safe_freshness(app)
+        # 注意：盘前**不**执行订单。08:10 时当日 K 线尚未生成，按当日开盘价成交
+        # 无从取值，会把所有订单误判为"停牌失效"。成交统一放在盘后（见 post-market）：
+        # 决策在 D-1 盘前作出，成交按 D 日开盘价，D 日收盘后才结算——既无穿越，也可审计。
         if not args.no_execute:
-            # 先把昨天提交、今天到期的订单按开盘执行（确定性，不经模型）
-            _print({"execution": execute_pending(app, today)})
+            _print({"note": "盘前不执行订单；到期的订单在当日盘后按开盘价成交"})
         text = prompts.TASK_PRE_MARKET.format(
             trade_date=today, now=datetime.now().isoformat(timespec="minutes"),
             market_through=(freshness.get("market") or {}).get("index_last_date", "未知"),

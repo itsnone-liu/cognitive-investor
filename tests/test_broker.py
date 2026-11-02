@@ -28,9 +28,23 @@ def bars(open_px: float, prev_close: float | None = None):
 
 
 def test_reject_past_trade_date(broker: Broker) -> None:
-    res = broker.submit("a", OrderRequest("600519", "buy", 100, "2026-11-02"), today="2026-11-02")
+    res = broker.submit("a", OrderRequest("600519", "buy", 100, "2026-10-31"),
+                        today="2026-11-02", submitted_at="2026-11-02T08:10:00")
     assert not res["ok"]
     assert "禁止时间穿越" in res["reject_reason"]
+
+
+def test_same_day_before_open_allowed(broker: Broker) -> None:
+    res = broker.submit("a", OrderRequest("600519", "buy", 100, "2026-11-02"),
+                        today="2026-11-02", submitted_at="2026-11-02T08:10:00")
+    assert res["ok"], res
+
+
+def test_same_day_after_open_rejected(broker: Broker) -> None:
+    res = broker.submit("a", OrderRequest("600519", "buy", 100, "2026-11-02"),
+                        today="2026-11-02", submitted_at="2026-11-02T10:30:00")
+    assert not res["ok"]
+    assert "09:25" in res["reject_reason"]
 
 
 def test_reject_non_lot(broker: Broker) -> None:
