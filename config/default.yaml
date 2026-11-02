@@ -1,0 +1,83 @@
+env: dev
+data_root: ~/ci-data
+timezone: Asia/Shanghai
+
+models:
+  # 主路由 + 分层 fallback。切层必须留痕（见 ci/llm/router.py 与审计日志）。
+  targets:
+    - name: bailian-deepseek-pro
+      provider: bailian
+      base_url: https://dashscope.aliyuncs.com/compatible-mode/v1
+      model: deepseek-v4-pro
+      api_key_env: DASHSCOPE_API_KEY
+      context_window: 131072
+      max_tokens: 8192
+      timeout_s: 300
+      supports_tools: true
+
+    # L1：同平台、同厂商系列，换模型但不换故障域
+    - name: bailian-deepseek-flash
+      provider: bailian
+      base_url: https://dashscope.aliyuncs.com/compatible-mode/v1
+      model: deepseek-v4.1-flash
+      api_key_env: DASHSCOPE_API_KEY
+      context_window: 131072
+      max_tokens: 8192
+      timeout_s: 240
+      supports_tools: true
+      extra_body:
+        enable_thinking: false
+
+    # L2：独立配额池（订阅端点），用于平台级故障时保命
+    - name: tokenplan-deepseek-flash
+      provider: bailian-tokenplan
+      base_url: https://token-plan.cn-beijing.maas.aliyuncs.com/compatible-mode/v1
+      model: deepseek-v4.1-flash
+      api_key_env: TOKENPLAN_API_KEY
+      context_window: 131072
+      max_tokens: 8192
+      timeout_s: 240
+      supports_tools: true
+      extra_body:
+        enable_thinking: false
+
+router:
+  max_attempts_per_target: 2
+  backoff_base_s: 3.0
+  rate_limit_wait_s: 60.0
+  circuit_fail_threshold: 3
+  circuit_cooldown_s: 300.0
+  max_total_calls_per_task: 40
+
+broker:
+  initial_cash: 1000000
+  max_position_pct: 0.15
+  max_gross_pct: 0.80
+  commission_rate: 0.00025
+  min_commission: 5.0
+  stamp_duty_sell: 0.0005
+  transfer_fee: 0.00001
+  slippage_bps: 5.0
+  lot_size: 100
+  price_limit_pct_main: 0.10
+  price_limit_pct_star: 0.20
+  price_limit_pct_gem: 0.20
+  price_limit_pct_bj: 0.30
+  drawdown_review_pct: 0.10
+  drawdown_block_pct: 0.15
+
+gateway:
+  base_url: http://100.94.254.42:8770
+  token_env: CI_GATEWAY_TOKEN
+  timeout_s: 45
+
+account:
+  id: alpha
+  name: 投资研究员 Alpha
+
+agent:
+  max_steps: 30
+
+schedule:
+  pre_market: "08:10"
+  post_market: "18:30"

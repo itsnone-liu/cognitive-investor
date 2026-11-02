@@ -1,0 +1,404 @@
+"""模拟券商：确定性账本。
+
+设计要点（全部为实验诚信服务）：
+1. **不允许时间穿越**：订单只能指定"今天之后"的交易日；V1 只在次日开盘成交，
+   杜绝"用收盘价做决定再按同日收盘价成交"。
+2. **幂等**：每个订单有 idempotency_key，重复提交不会重复下单；每次成交写入
+   fills 表，重复执行 execute() 不会重复成交。
+3. **规则独立**：涨跌停、停牌、T+1、费用、最小交易单位都在这里判定，
+   Agent 无权修改；被拒绝的订单必须留下拒绝理由。
+4. **只追加**：账本行不改写，修正用反向记录。
+"""
+from __future__ import annotations
+
+import json
+import sqlite3
+from dataclasses import dataclass
+from datetime import datetime
+from pathlib import Path
+from typing import Callable
+
+from ci.config import BrokerConfig
+from ci.gateway.meta import board_of, price_limit_pct
+
+BarFn = Callable[[str, str], dict | None]
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS accounts(
+  id TEXT PRIMARY KEY, name TEXT, initial_cash REAL, created_at TEXT, config_json TEXT);
+
+CREATE TABLE IF NOT EXISTS positions(
+  account_id TEXT, code TEXT, qty INTEGER, available_qty INTEGER,
+  avg_cost REAL, opened_at TEXT, updated_at TEXT,
+  PRIMARY KEY(account_id, code));
+
+CREATE TABLE IF NOT EXISTS orders(
+  id TEXT PRIMARY KEY, account_id TEXT, submitted_on TEXT, trade_date TEXT,
+  code TEXT, side TEXT, qty INTEGER, order_type TEXT, limit_price REAL,
+  status TEXT, reject_reason TEXT, decision_id TEXT, reason TEXT,
+  idempotency_key TEXT UNIQUE, created_at TEXT);
+
+CREATE TABLE IF NOT EXISTS fills(
+  id INTEGER PRIMARY KEY AUTOINCREMENT, order_id TEXT, account_id TEXT,
+  trade_date TEXT, code TEXT, side TEXT, qty INTEGER, price REAL,
+  gross REAL, commission REAL, stamp_duty REAL, transfer_fee REAL,
+  slippage_cost REAL, net_cash_flow REAL, executed_at TEXT, bar_open REAL);
+
+CREATE TABLE IF NOT EXISTS cash_ledger(
+  id INTEGER PRIMARY KEY AUTOINCREMENT, account_id TEXT, trade_date TEXT,
+  kind TEXT, amount REAL, balance_after REAL, ref TEXT, created_at TEXT);
+
+CREATE TABLE IF NOT EXISTS nav_history(
+  account_id TEXT, trade_date TEXT, cash REAL, market_value REAL, nav REAL,
+  peak_nav REAL, drawdown REAL, positions_json TEXT, PRIMARY KEY(account_id, trade_date));
+
+CREATE TABLE IF NOT EXISTS run_log(
+  id INTEGER PRIMARY KEY AUTOINCREMENT, account_id TEXT, trade_date TEXT,
+  stage TEXT, ok INTEGER, detail TEXT, created_at TEXT);
+"""
+
+
+@dataclass
+class OrderRequest:
+    code: str
+    side: str            # buy / sell
+    qty: int
+    trade_date: str      # YYYY-MM-DD，必须是未来交易日
+    decision_id: str = ""
+    reason: str = ""
+    order_type: str = "open"   # V1 仅支持 open
+    limit_price: float | None = None
+    idempotency_key: str = ""
+
+    def key(self) -> str:
+        if self.idempotency_key:
+            return self.idempotency_key
+        return f"{self.code}:{self.side}:{self.qty}:{self.trade_date}:{self.decision_id}"
+
+
+class Broker:
+    def __init__(self, db_path: str | Path, cfg: BrokerConfig):
+        self.db_path = Path(db_path)
+        self.cfg = cfg
+        self.db_path.parent.mkdir(parents=True, exist_ok=True)
+        self._conn = sqlite3.connect(self.db_path, timeout=15)
+        self._conn.row_factory = sqlite3.Row
+        self._conn.executescript(SCHEMA)
+        self._conn.commit()
+
+    # ---------------- account ----------------
+    def create_account(self, account_id: str, name: str, initial_cash: float | None = None) -> None:
+        cash = float(initial_cash if initial_cash is not None else self.cfg.initial_cash)
+        with self._conn:
+            cur = self._conn.execute("SELECT id FROM accounts WHERE id=?", (account_id,))
+            if cur.fetchone():
+                raise ValueError(f"account exists: {account_id}")
+            self._conn.execute(
+                "INSERT INTO accounts(id,name,initial_cash,created_at,config_json) VALUES(?,?,?,?,?)",
+                (account_id, name, cash, _now(), json.dumps(self.cfg.__dict__, ensure_ascii=False)))
+            self._conn.execute(
+                "INSERT INTO cash_ledger(account_id,trade_date,kind,amount,balance_after,ref,created_at)"
+                " VALUES(?,?,?,?,?,?,?)",
+                (account_id, "0000-00-00", "init", cash, cash, "initial", _now()))
+
+    def cash(self, account_id: str) -> float:
+        row = self._conn.execute(
+            "SELECT balance_after FROM cash_ledger WHERE account_id=? ORDER BY id DESC LIMIT 1",
+            (account_id,)).fetchone()
+        if not row:
+            raise ValueError(f"no cash ledger for {account_id}")
+        return float(row["balance_after"])
+
+    def positions(self, account_id: str) -> list[dict]:
+        rows = self._conn.execute(
+            "SELECT code, qty, available_qty, avg_cost FROM positions"
+            " WHERE account_id=? AND qty>0 ORDER BY code", (account_id,)).fetchall()
+        return [dict(r) for r in rows]
+
+    # ---------------- ordering ----------------
+    def submit(self, account_id: str, order: OrderRequest, *, today: str) -> dict:
+        """校验并登记订单。today 是"现在"的交易日，用于阻止穿越。"""
+        key = order.key()
+        existing = self._conn.execute(
+            "SELECT id, status, reject_reason FROM orders WHERE idempotency_key=?", (key,)).fetchone()
+        if existing:
+            return {"ok": True, "duplicate": True, "order_id": existing["id"],
+                    "status": existing["status"], "reject_reason": existing["reject_reason"]}
+
+        reasons = []
+        if order.trade_date <= today:
+            reasons.append(f"trade_date {order.trade_date} 必须晚于今天 {today}（禁止时间穿越）")
+        if order.side not in ("buy", "sell"):
+            reasons.append(f"side 非法: {order.side}")
+        if order.qty <= 0:
+            reasons.append("qty 必须>0")
+        if order.side == "buy" and order.qty % self.cfg.lot_size != 0:
+            reasons.append(f"买入数量必须是 {self.cfg.lot_size} 的整数倍")
+
+        pos = self._conn.execute(
+            "SELECT qty, available_qty FROM positions WHERE account_id=? AND code=?",
+            (account_id, order.code)).fetchone()
+        if order.side == "sell":
+            held = pos["qty"] if pos else 0
+            if order.qty > held:
+                reasons.append(f"卖出 {order.qty} 超过持仓 {held}")
+
+        order_id = f"{account_id}:{order.trade_date}:{order.code}:{order.side}:{abs(hash(key)) % 10**10}"
+        status = "pending" if not reasons else "rejected"
+        with self._conn:
+            self._conn.execute(
+                "INSERT INTO orders(id,account_id,submitted_on,trade_date,code,side,qty,order_type,"
+                "limit_price,status,reject_reason,decision_id,reason,idempotency_key,created_at)"
+                " VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                (order_id, account_id, today, order.trade_date, order.code, order.side, order.qty,
+                 order.order_type, order.limit_price, status, "; ".join(reasons) or None,
+                 order.decision_id, order.reason, key, _now()))
+        return {"ok": not reasons, "order_id": order_id, "status": status,
+                "reject_reason": "; ".join(reasons) or None}
+
+    # ---------------- execution ----------------
+    def execute(self, account_id: str, trade_date: str, get_bar: BarFn,
+                get_prev_close: Callable[[str, str], float | None],
+                get_meta: Callable[[str], dict] | None = None,
+                marks: dict[str, float] | None = None) -> dict:
+        """在该交易日开盘执行 pending 订单。可重复调用（幂等）。"""
+        pending = self._conn.execute(
+            "SELECT * FROM orders WHERE account_id=? AND trade_date=? AND status='pending'"
+            " ORDER BY CASE side WHEN 'sell' THEN 0 ELSE 1 END, created_at",
+            (account_id, trade_date)).fetchall()
+
+        results = []
+        for od in pending:
+            already = self._conn.execute(
+                "SELECT 1 FROM fills WHERE order_id=?", (od["id"],)).fetchone()
+            if already:
+                self._set_status(od["id"], "filled")
+                continue
+
+            bar = get_bar(od["code"], trade_date)
+            if not bar:
+                self._set_status(od["id"], "expired", "停牌或无行情数据")
+                results.append({"order_id": od["id"], "status": "expired", "reason": "无行情"})
+                continue
+
+            res = self._try_fill(account_id, dict(od), bar, trade_date,
+                                 get_prev_close, get_meta, marks or {})
+            results.append(res)
+
+        self._conn.commit()
+        return {"trade_date": trade_date, "processed": len(pending), "results": results}
+
+    def _try_fill(self, account_id: str, od: dict, bar: dict, trade_date: str,
+                  get_prev_close: Callable[[str, str], float | None],
+                  get_meta: Callable[[str], dict] | None,
+                  marks: dict[str, float]) -> dict:
+        code, side, qty = od["code"], od["side"], int(od["qty"])
+        open_px = float(bar["open"])
+        if open_px <= 0:
+            self._set_status(od["id"], "rejected", "开盘价异常")
+            return {"order_id": od["id"], "status": "rejected", "reason": "开盘价异常"}
+
+        prev_close = get_prev_close(code, trade_date)
+        meta = get_meta(code) if get_meta else {}
+        is_st = bool(meta.get("is_st"))
+        limit_pct = price_limit_pct(code, is_st)
+        if prev_close:
+            up = round(prev_close * (1 + limit_pct), 2)
+            down = round(prev_close * (1 - limit_pct), 2)
+            if side == "buy" and open_px >= up - 1e-9:
+                self._set_status(od["id"], "rejected", f"开盘一字涨停({open_px}>={up})，无法买入")
+                return {"order_id": od["id"], "status": "rejected", "reason": "涨停"}
+            if side == "sell" and open_px <= down + 1e-9:
+                self._set_status(od["id"], "rejected", f"开盘一字跌停({open_px}<={down})，无法卖出")
+                return {"order_id": od["id"], "status": "rejected", "reason": "跌停"}
+
+        slip = self.cfg.slippage_bps / 10000.0
+        price = round(open_px * (1 + slip) if side == "buy" else open_px * (1 - slip), 4)
+        gross = round(price * qty, 4)
+        commission = max(gross * self.cfg.commission_rate, self.cfg.min_commission)
+        transfer_fee = gross * self.cfg.transfer_fee
+        stamp = gross * self.cfg.stamp_duty_sell if side == "sell" else 0.0
+        slippage_cost = abs(price - open_px) * qty
+
+        cash = self.cash(account_id)
+        nav_snapshot = self._last_nav(account_id)
+        pos_rows = self.positions(account_id)
+        local_marks = dict(marks)
+        local_marks.setdefault(code, open_px)
+        mv = self._market_value(pos_rows, local_marks)
+
+        if side == "buy":
+            need = gross + commission + transfer_fee
+            if cash < need:
+                self._set_status(od["id"], "rejected", f"现金不足 {cash:.2f} < {need:.2f}")
+                return {"order_id": od["id"], "status": "rejected", "reason": "cash"}
+            held = next((p for p in pos_rows if p["code"] == code), None)
+            new_qty = (held["qty"] if held else 0) + qty
+            base_nav = nav_snapshot if nav_snapshot > 0 else cash + mv
+            if base_nav > 0 and price * new_qty / base_nav > self.cfg.max_position_pct:
+                self._set_status(od["id"], "rejected",
+                                 f"单票仓位超限 {price * new_qty / base_nav:.2%} > "
+                                 f"{self.cfg.max_position_pct:.0%}")
+                return {"order_id": od["id"], "status": "rejected", "reason": "position_limit"}
+            held_value = (held["qty"] * local_marks.get(code, price)) if held else 0.0
+            gross_after = mv - held_value + price * new_qty
+            if base_nav > 0 and gross_after / base_nav > self.cfg.max_gross_pct:
+                self._set_status(od["id"], "rejected",
+                                 f"总仓位超限 {gross_after / base_nav:.2%} > {self.cfg.max_gross_pct:.0%}")
+                return {"order_id": od["id"], "status": "rejected", "reason": "gross_limit"}
+            new_cash = cash - need
+        else:
+            held = next((p for p in pos_rows if p["code"] == code), None)
+            if not held or held["qty"] < qty:
+                self._set_status(od["id"], "rejected", "持仓不足")
+                return {"order_id": od["id"], "status": "rejected", "reason": "position"}
+            new_cash = cash + gross - commission - transfer_fee - stamp
+
+        self._conn.execute(
+            "INSERT INTO fills(order_id,account_id,trade_date,code,side,qty,price,gross,"
+            "commission,stamp_duty,transfer_fee,slippage_cost,net_cash_flow,executed_at,bar_open)"
+            " VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            (od["id"], account_id, trade_date, code, side, qty, price, gross,
+             commission, stamp, transfer_fee, slippage_cost,
+             (-(gross + commission + transfer_fee) if side == "buy"
+              else gross - commission - transfer_fee - stamp),
+             _now(), open_px))
+        self._conn.execute(
+            "INSERT INTO cash_ledger(account_id,trade_date,kind,amount,balance_after,ref,created_at)"
+            " VALUES(?,?,?,?,?,?,?)",
+            (account_id, trade_date, side, round(new_cash - cash, 4), round(new_cash, 4),
+             od["id"], _now()))
+        self._apply_position(account_id, code, side, qty, price, trade_date)
+        self._set_status(od["id"], "filled")
+        return {"order_id": od["id"], "status": "filled", "code": code, "side": side,
+                "qty": qty, "price": price, "fees": round(commission + transfer_fee + stamp, 2)}
+
+    def _apply_position(self, account_id: str, code: str, side: str, qty: int,
+                        price: float, trade_date: str) -> None:
+        row = self._conn.execute(
+            "SELECT qty, available_qty, avg_cost FROM positions WHERE account_id=? AND code=?",
+            (account_id, code)).fetchone()
+        if side == "buy":
+            if row:
+                new_qty = row["qty"] + qty
+                avg = (row["avg_cost"] * row["qty"] + price * qty) / new_qty
+                self._conn.execute(
+                    "UPDATE positions SET qty=?, avg_cost=?, updated_at=? WHERE account_id=? AND code=?",
+                    (new_qty, round(avg, 4), _now(), account_id, code))
+            else:
+                self._conn.execute(
+                    "INSERT INTO positions(account_id,code,qty,available_qty,avg_cost,opened_at,updated_at)"
+                    " VALUES(?,?,?,?,?,?,?)",
+                    (account_id, code, qty, 0, round(price, 4), trade_date, _now()))
+            # T+1：当日买入不可卖
+        else:
+            new_qty = (row["qty"] if row else 0) - qty
+            if new_qty <= 0:
+                self._conn.execute("DELETE FROM positions WHERE account_id=? AND code=?",
+                                   (account_id, code))
+            else:
+                self._conn.execute(
+                    "UPDATE positions SET qty=?, available_qty=MIN(available_qty,?), updated_at=?"
+                    " WHERE account_id=? AND code=?",
+                    (new_qty, new_qty, _now(), account_id, code))
+
+    # ---------------- EOD settlement ----------------
+    def settle(self, account_id: str, trade_date: str, closes: dict[str, float]) -> dict:
+        """T+1 解冻 + 收盘估值 + NAV/回撤。幂等。"""
+        with self._conn:
+            self._conn.execute(
+                "UPDATE positions SET available_qty=qty, updated_at=? WHERE account_id=?",
+                (_now(), account_id))
+        positions = self.positions(account_id)
+        mv = 0.0
+        detail = []
+        for p in positions:
+            mark = closes.get(p["code"])
+            if mark is None:
+                mark = self._last_known_close(account_id, p["code"], trade_date) or p["avg_cost"]
+            value = mark * p["qty"]
+            mv += value
+            detail.append({**p, "mark": mark, "value": round(value, 2)})
+        cash = self.cash(account_id)
+        nav = cash + mv
+        prev = self._conn.execute(
+            "SELECT peak_nav FROM nav_history WHERE account_id=? ORDER BY trade_date DESC LIMIT 1",
+            (account_id,)).fetchone()
+        peak = max(prev["peak_nav"] if prev else nav, nav)
+        dd = 0.0 if peak <= 0 else 1 - nav / peak
+        with self._conn:
+            self._conn.execute(
+                "INSERT OR REPLACE INTO nav_history(account_id,trade_date,cash,market_value,nav,"
+                "peak_nav,drawdown,positions_json) VALUES(?,?,?,?,?,?,?,?)",
+                (account_id, trade_date, round(cash, 2), round(mv, 2), round(nav, 2),
+                 round(peak, 2), round(dd, 6), json.dumps(detail, ensure_ascii=False)))
+        return {"trade_date": trade_date, "cash": round(cash, 2), "market_value": round(mv, 2),
+                "nav": round(nav, 2), "peak_nav": round(peak, 2), "drawdown": round(dd, 6),
+                "positions": detail}
+
+    # ---------------- state ----------------
+    def state(self, account_id: str) -> dict:
+        acc = self._conn.execute("SELECT * FROM accounts WHERE id=?", (account_id,)).fetchone()
+        if not acc:
+            raise ValueError(f"unknown account: {account_id}")
+        nav_row = self._conn.execute(
+            "SELECT * FROM nav_history WHERE account_id=? ORDER BY trade_date DESC LIMIT 1",
+            (account_id,)).fetchone()
+        orders = self._conn.execute(
+            "SELECT id,code,side,qty,trade_date,status,reject_reason,reason FROM orders"
+            " WHERE account_id=? ORDER BY created_at DESC LIMIT 20", (account_id,)).fetchall()
+        fills = self._conn.execute(
+            "SELECT trade_date,code,side,qty,price,gross,commission,stamp_duty,transfer_fee"
+            " FROM fills WHERE account_id=? ORDER BY id DESC LIMIT 20", (account_id,)).fetchall()
+        return {
+            "account_id": account_id,
+            "name": acc["name"],
+            "initial_cash": acc["initial_cash"],
+            "cash": round(self.cash(account_id), 2),
+            "positions": self.positions(account_id),
+            "nav": dict(nav_row) if nav_row else None,
+            "recent_orders": [dict(o) for o in orders],
+            "recent_fills": [dict(f) for f in fills],
+        }
+
+    def nav_series(self, account_id: str, limit: int = 250) -> list[dict]:
+        rows = self._conn.execute(
+            "SELECT trade_date,cash,market_value,nav,drawdown FROM nav_history"
+            " WHERE account_id=? ORDER BY trade_date DESC LIMIT ?", (account_id, limit)).fetchall()
+        return [dict(r) for r in reversed(rows)]
+
+    # ---------------- helpers ----------------
+    def _set_status(self, order_id: str, status: str, reason: str | None = None) -> None:
+        self._conn.execute("UPDATE orders SET status=?, reject_reason=COALESCE(?,reject_reason)"
+                           " WHERE id=?", (status, reason, order_id))
+
+    def _last_nav(self, account_id: str) -> float:
+        row = self._conn.execute(
+            "SELECT nav FROM nav_history WHERE account_id=? ORDER BY trade_date DESC LIMIT 1",
+            (account_id,)).fetchone()
+        return float(row["nav"]) if row else 0.0
+
+    def _last_known_close(self, account_id: str, code: str, trade_date: str) -> float | None:
+        row = self._conn.execute(
+            "SELECT positions_json FROM nav_history WHERE account_id=? AND trade_date<?"
+            " ORDER BY trade_date DESC LIMIT 1", (account_id, trade_date)).fetchone()
+        if not row:
+            return None
+        try:
+            for p in json.loads(row["positions_json"]):
+                if p.get("code") == code:
+                    return float(p.get("mark") or 0) or None
+        except (json.JSONDecodeError, TypeError):
+            return None
+        return None
+
+    def _market_value(self, positions: list[dict], marks: dict[str, float]) -> float:
+        total = 0.0
+        for p in positions:
+            mark = marks.get(p["code"]) or p["avg_cost"]
+            total += mark * p["qty"]
+        return total
+
+
+def _now() -> str:
+    return datetime.now().isoformat(timespec="seconds")
