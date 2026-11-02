@@ -129,6 +129,7 @@ class CognitionStore:
                 "VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
                 (pid, title[:300], statement, goal, phenomenon, existing_view, gap,
                  observable, "open", priority, _now(), _now()))
+        self.export_markdown()
         return pid
 
     def update_problem(self, pid: str, **fields) -> None:
@@ -142,12 +143,14 @@ class CognitionStore:
         with self.conn:
             self.conn.execute(f"UPDATE problems SET {', '.join(sets)}, updated_at=? WHERE id=?",
                               (*vals, pid))
+        self.export_markdown()
 
     def close_problem(self, pid: str, resolution: str, status: str = "resolved") -> None:
         with self.conn:
             self.conn.execute(
                 "UPDATE problems SET status=?, resolution=?, closed_at=?, updated_at=? WHERE id=?",
                 (status, resolution, _now(), _now(), pid))
+        self.export_markdown()
 
     def problems(self, status: str | None = None, limit: int = 20) -> list[dict]:
         if status:
@@ -175,12 +178,14 @@ class CognitionStore:
                  json.dumps(distinguishing_predictions or [], ensure_ascii=False),
                  json.dumps(falsifiers or [], ensure_ascii=False),
                  action_diff, horizon, "candidate", _now(), _now()))
+        self.export_markdown()
         return xid
 
     def set_explanation_status(self, xid: str, status: str, verdict: str = "") -> None:
         with self.conn:
             self.conn.execute("UPDATE explanations SET status=?, verdict=?, updated_at=? WHERE id=?",
                               (status, verdict, _now(), xid))
+        self.export_markdown()
 
     def explanations(self, problem_id: str | None = None, status: str | None = None) -> list[dict]:
         sql = "SELECT * FROM explanations WHERE 1=1"
