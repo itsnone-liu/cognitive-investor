@@ -314,11 +314,11 @@ def _tick(app: App, stage: str, *, force: bool = False) -> int:
         return 3
 
     try:
-        days = app.gateway.trading_days(today, today).get("days") or []
+        is_td = app.gateway.is_trading_day(today)
     except Exception as exc:  # noqa: BLE001
         print(json.dumps({"ok": False, "reason": f"取交易日历失败: {exc}"}, ensure_ascii=False))
         return 3
-    if not days:
+    if not is_td:
         print(json.dumps({"ok": True, "skipped": True, "reason": "非交易日"}, ensure_ascii=False))
         return 0
 

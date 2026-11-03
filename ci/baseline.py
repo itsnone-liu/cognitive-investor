@@ -70,7 +70,7 @@ def run(app: App, trade_date: str, *, dry_run: bool = False) -> dict:
                 thesis=f"[基线] {code} 收盘 {closes[-1]} < MA60 {ma60:.2f}，按冻结规则退出",
                 chosen=f"sell {code} {pos['available_qty']}",
                 falsifier="基线规则本身不试图预测，本决策不做认知假设",
-                decision_id=f"bl-exit-{trade_date}-{code}")
+                decision_id=f"bl-exit-{trade_date}-{code}", account=acct)
             if pos["available_qty"] > 0:
                 if not dry_run:
                     res = app.broker.submit(acct, OrderRequest(
@@ -117,7 +117,7 @@ def run(app: App, trade_date: str, *, dry_run: bool = False) -> dict:
                        f" 月线多头={cand['monthly_ma_bull']}, 20日均额={cand['amount_20d_avg_yi']}亿）",
                 chosen=f"buy {code} {qty}",
                 falsifier="基线不做认知假设；退出由 MA60 规则决定",
-                decision_id=f"bl-entry-{trade_date}-{code}")
+                decision_id=f"bl-entry-{trade_date}-{code}", account=acct)
             if not dry_run:
                 res = app.broker.submit(acct, OrderRequest(
                     code=code, side="buy", qty=qty,

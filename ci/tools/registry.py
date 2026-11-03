@@ -154,7 +154,8 @@ class ToolBox:
             trade_date=trade_date, kind=kind, thesis=thesis, chosen=chosen,
             alternatives=alternatives, expected=expected, falsifier=falsifier,
             cognitive_version=cognitive_version, evidence_ids=evidence_ids,
-            model_target=getattr(self, "model_target", ""), model_name=getattr(self, "model_name", ""))
+            model_target=getattr(self, "model_target", ""),
+            model_name=getattr(self, "model_name", ""), account=self.account_id)
         return {"decision_id": did}
 
     def _order_submit(self, code: str, side: str, qty: int, trade_date: str,

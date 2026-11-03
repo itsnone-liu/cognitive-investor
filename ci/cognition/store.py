@@ -57,7 +57,7 @@ CREATE TABLE IF NOT EXISTS decisions(
   id TEXT PRIMARY KEY, trade_date TEXT, kind TEXT, thesis TEXT, chosen TEXT,
   alternatives TEXT, cognitive_version TEXT, expected TEXT, falsifier TEXT,
   model_target TEXT, model_name TEXT, evidence_ids TEXT, sealed_hash TEXT,
-  created_at TEXT);
+  created_at TEXT, account TEXT DEFAULT 'alpha');
 
 CREATE TABLE IF NOT EXISTS revision_log(
   id INTEGER PRIMARY KEY AUTOINCREMENT, ts TEXT, node_id TEXT, from_version INTEGER,
@@ -94,7 +94,13 @@ class CognitionStore:
         self.conn = sqlite3.connect(self.db_path, timeout=15)
         self.conn.row_factory = sqlite3.Row
         self.conn.executescript(SCHEMA)
+        self._migrate()
         self.conn.commit()
+
+    def _migrate(self) -> None:
+        cols = {r[1] for r in self.conn.execute("PRAGMA table_info(decisions)").fetchall()}
+        if "account" not in cols:
+            self.conn.execute("ALTER TABLE decisions ADD COLUMN account TEXT DEFAULT 'alpha'")
 
     # ---------------- evidence ----------------
     def add_evidence(self, *, title: str, excerpt: str, source_url: str = "",
@@ -219,6 +225,11 @@ class CognitionStore:
                 "INSERT INTO cog_versions(node_id,version,claim,boundary,rationale,evidence_ids,"
                 "change_kind,trigger,created_at) VALUES(?,?,?,?,?,?,?,?,?)",
                 (nid, 1, claim, boundary, "初版", ev, "within_framework", "initial", _now()))
+            self.conn.execute(
+                "INSERT INTO revision_log(ts,node_id,from_version,to_version,change_kind,trigger,"
+                "evidence_ids,decision_impact,note) VALUES(?,?,?,?,?,?,?,?,?)",
+                (_now(), nid, 0, 1, "within_framework", "new_node", ev,
+                 action_implication, f"新增：{title}"))
             if supersedes:
                 self.conn.execute(
                     "UPDATE cog_nodes SET status='superseded', superseded_by=?, updated_at=?"
@@ -307,7 +318,7 @@ class CognitionStore:
                         alternatives: list[dict] | None = None, cognitive_version: str = "",
                         expected: str = "", falsifier: str = "", model_target: str = "",
                         model_name: str = "", evidence_ids: list[str] | None = None,
-                        decision_id: str = "") -> str:
+                        decision_id: str = "", account: str = "alpha") -> str:
         did = decision_id or _uid("dc", trade_date + thesis[:40])
         payload = json.dumps({"thesis": thesis, "chosen": chosen, "alternatives": alternatives or [],
                               "cognitive_version": cognitive_version, "expected": expected,
@@ -318,16 +329,21 @@ class CognitionStore:
             self.conn.execute(
                 "INSERT OR REPLACE INTO decisions(id,trade_date,kind,thesis,chosen,alternatives,"
                 "cognitive_version,expected,falsifier,model_target,model_name,evidence_ids,"
-                "sealed_hash,created_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                "sealed_hash,created_at,account) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                 (did, trade_date, kind, thesis, chosen,
                  json.dumps(alternatives or [], ensure_ascii=False), cognitive_version,
                  expected, falsifier, model_target, model_name,
-                 json.dumps(evidence_ids or [], ensure_ascii=False), sealed, _now()))
+                 json.dumps(evidence_ids or [], ensure_ascii=False), sealed, _now(), account))
         return did
 
-    def recent_decisions(self, limit: int = 10) -> list[dict]:
-        rows = self.conn.execute(
-            "SELECT * FROM decisions ORDER BY created_at DESC LIMIT ?", (limit,)).fetchall()
+    def recent_decisions(self, limit: int = 10, account: str | None = None) -> list[dict]:
+        if account:
+            rows = self.conn.execute(
+                "SELECT * FROM decisions WHERE account=? ORDER BY created_at DESC LIMIT ?",
+                (account, limit)).fetchall()
+        else:
+            rows = self.conn.execute(
+                "SELECT * FROM decisions ORDER BY created_at DESC LIMIT ?", (limit,)).fetchall()
         return [dict(r) for r in rows]
 
     # ---------------- world model / reflections ----------------
@@ -362,7 +378,7 @@ class CognitionStore:
     def evolution(self, limit: int = 50) -> list[dict]:
         rows = self.conn.execute(
             "SELECT r.*, n.title FROM revision_log r LEFT JOIN cog_nodes n ON n.id=r.node_id"
-            " ORDER BY r.ts DESC LIMIT ?", (limit,)).fetchall()
+            " ORDER BY r.ts DESC, r.id DESC LIMIT ?", (limit,)).fetchall()
         return [dict(r) for r in rows]
 
     # ---------------- markdown projection ----------------

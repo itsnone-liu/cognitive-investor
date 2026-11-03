@@ -16,6 +16,7 @@ from urllib.parse import parse_qs, urlparse
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
 
+from ci.gateway import calendar as cal  # noqa: E402
 from ci.gateway import capobs, decision, screen, tdx  # noqa: E402
 
 BIND = os.environ.get("CI_GATEWAY_BIND", "100.94.254.42")
@@ -127,9 +128,21 @@ class Handler(BaseHTTPRequestHandler):
                 market=q.get("market") or None)
 
         if path == "/market/days":
-            days = tdx.trading_days(q.get("start"), q.get("end"))
+            start = q.get("start") or "2000-01-01"
+            end = q.get("end") or datetime.now().date().isoformat()
+            try:
+                days = cal.trading_days(start, end)
+                src = "baostock"
+            except Exception as exc:  # noqa: BLE001
+                days = tdx.trading_days(start, end)
+                src = f"tdx-fallback({exc})"
             return {"days": days, "count": len(days),
-                    "data_through": days[-1] if days else None}
+                    "data_through": days[-1] if days else None, "source": src}
+
+        if path == "/market/is_trading_day":
+            day = q.get("date") or datetime.now().date().isoformat()
+            return {"date": day, "is_trading_day": cal.is_trading_day(day),
+                    "source": "baostock"}
 
         if path == "/capital/coverage":
             return capobs.coverage()

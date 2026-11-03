@@ -81,7 +81,7 @@ def build_context(*, cognition: CognitionStore, broker: Broker, account_id: str,
             parts.append(f"- `{p['id']}`（{p['check_date']}）：{p['statement'][:180]}")
 
     # 7) 近期决策（避免自相矛盾，也避免重复）
-    recent = cognition.recent_decisions(3)
+    recent = cognition.recent_decisions(3, account=account_id)
     if recent:
         parts.append("## 最近封存的决策")
         for d in recent:

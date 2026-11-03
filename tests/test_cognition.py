@@ -27,7 +27,7 @@ def test_node_versioning_keeps_history(cog: CognitionStore) -> None:
     assert node["version"] == 2
 
     hist = cog.evolution()
-    assert len(hist) == 1
+    assert len(hist) == 2                     # 1 条新增 + 1 条修订
     assert hist[0]["change_kind"] == "boundary_revision"
     assert hist[0]["from_version"] == 1 and hist[0]["to_version"] == 2
 

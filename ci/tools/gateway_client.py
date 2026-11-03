@@ -55,6 +55,9 @@ class GatewayClient:
     def screen(self, **params) -> dict:
         return self._get("/market/screen", params)
 
+    def is_trading_day(self, day: str) -> dict:
+        return self._get("/market/is_trading_day", {"date": day})
+
     def trading_days(self, start: str | None = None, end: str | None = None) -> dict:
         return self._get("/market/days", {"start": start, "end": end})
 
