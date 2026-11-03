@@ -322,6 +322,18 @@ def _tick(app: App, stage: str, *, force: bool = False) -> int:
         print(json.dumps({"ok": True, "skipped": True, "reason": "非交易日"}, ensure_ascii=False))
         return 0
 
+    # 时间窗守卫：盘前必须在开盘前跑完，盘后必须在收盘后跑。
+    # 否则会用当日收盘数据补做"盘前决策"，污染"事前封存"的实验前提。
+    now_hm = datetime.now().strftime("%H:%M")
+    windows = {"pre_market": ("00:00", "09:25"), "post_market": ("15:00", "23:59")}
+    lo, hi = windows[stage]
+    if not (lo <= now_hm <= hi):
+        print(json.dumps({"ok": True, "skipped": True,
+                          "reason": f"{stage} 只允许 {lo}-{hi} 运行，当前 {now_hm}；"
+                                    f"拒绝用收盘后数据补做盘前决策"},
+                         ensure_ascii=False))
+        return 0
+
     done = app.runner.db.execute(
         "SELECT id, status, finished_at FROM runs WHERE task_type=? AND trade_date=?"
         " AND status='done' ORDER BY started_at DESC LIMIT 1", (stage, today)).fetchone()
