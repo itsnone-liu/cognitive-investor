@@ -78,6 +78,7 @@ class ToolBox:
         h["market_calendar"] = lambda start=None, end=None: self.gw.trading_days(start, end)
         h["market_screen"] = self._market_screen
         h["capital_coverage"] = lambda: self.gw.capital_coverage()
+        h["intraday_profile"] = self._intraday_profile
         h["capital_facts"] = lambda metric=None, subject=None, start=None, end=None, \
             as_of=None, limit=500: self.gw.capital_facts(
                 metric=metric, subject=subject, start=start, end=end, as_of=as_of, limit=limit)
@@ -122,6 +123,67 @@ class ToolBox:
     def _problem_update(self, problem_id: str, **fields) -> dict:
         self.cog.update_problem(problem_id, **fields)
         return {"updated": problem_id}
+
+
+    def _intraday_profile(self, code: str, trade_date: str) -> dict:
+        """某标的某交易日的分时量能结构（只读本地 intraday_minute 表）。
+
+        数据来源：通达信分时（3-6 秒轮询采样的分钟级价格+成交量），非逐笔。
+        返回 5 分钟聚合 K 线与时段量能结构，供判断"回落段量能方向"。
+        """
+        rows = self.cog.conn.execute(
+            "SELECT hm, price, vol, name FROM intraday_minute"
+            " WHERE code=? AND trade_date=? ORDER BY hm", (code, trade_date)).fetchall()
+        if not rows:
+            avail = [r[0] for r in self.cog.conn.execute(
+                "SELECT DISTINCT trade_date FROM intraday_minute ORDER BY trade_date DESC LIMIT 8")]
+            return {"ok": False, "reason": "该标的该日无分时记录",
+                    "available_dates": avail,
+                    "note": "分时表覆盖 2026-09-01 起；非交易日无数据"}
+
+        pts = [(r["hm"], float(r["price"]), float(r["vol"] or 0)) for r in rows]
+        am = [x for x in pts if x[0] < "11:31"]
+        pm = [x for x in pts if x[0] >= "13:00"]
+        vam, vpm = sum(x[2] for x in am), sum(x[2] for x in pm)
+        hi_i = max(range(len(pts)), key=lambda i: pts[i][1])
+        lo_i = min(range(len(pts)), key=lambda i: pts[i][1])
+
+        bars5 = []
+        for i in range(0, len(pts), 5):
+            seg = pts[i:i + 5]
+            if seg:
+                bars5.append({"t": seg[0][0], "open": seg[0][1],
+                              "high": max(x[1] for x in seg), "low": min(x[1] for x in seg),
+                              "close": seg[-1][1], "vol": sum(x[2] for x in seg)})
+
+        after_hi = pts[hi_i:]
+        q = max(len(after_hi) // 4, 1)
+        segs = []
+        for i in range(4):
+            s = after_hi[i * q:(i + 1) * q]
+            if s:
+                segs.append({"from": s[0][0], "to": s[-1][0],
+                             "vol": sum(x[2] for x in s),
+                             "avg_price": round(sum(x[1] * x[2] for x in s) / max(sum(x[2] for x in s), 1e-9), 4)})
+
+        last30 = [x for x in pts if x[0] >= "14:30"]
+        mid = [x for x in pts if "13:00" <= x[0] < "14:30"]
+
+        return {
+            "ok": True, "code": code, "trade_date": trade_date,
+            "name": rows[0]["name"], "points": len(pts),
+            "open": pts[0][1], "close": pts[-1][1],
+            "high": {"price": pts[hi_i][1], "at": pts[hi_i][0]},
+            "low": {"price": pts[lo_i][1], "at": pts[lo_i][0]},
+            "am_vol": vam, "pm_vol": vpm,
+            "pm_am_ratio_per_min": round((vpm / max(len(pm), 1)) / max(vam / max(len(am), 1), 1e-9), 2),
+            "after_high_segments": segs,
+            "last30_vol": sum(x[2] for x in last30),
+            "mid_vol_13to1430": sum(x[2] for x in mid),
+            "last30_vs_mid": round(sum(x[2] for x in last30) / max(sum(x[2] for x in mid), 1e-9), 2),
+            "bars5": bars5,
+            "caveat": "分时来自 3-6 秒轮询采样，量能时段分布可靠，但不能当逐笔或精确成交额使用；vol 为通达信原始成交量单位",
+        }
 
     def _market_screen(self, min_amount_yi: float = 0.5, limit: int = 40,
                        require_monthly_bull: bool = False, sort_by: str = "composite",
@@ -207,6 +269,10 @@ SCHEMAS = [
              "sort_by": {"type": "string", "description": "排序字段，默认 composite"},
              "market": {"type": "string", "enum": ["sh", "sz", "bj"]},
              "exclude_st": B, "min_price": N, "max_price": N}),
+    _schema("intraday_profile",
+            "某标的某日的分时量能结构（5分钟K线+上下午量比+日内高点后四段量能+尾盘30分钟量比）。"
+            "用于判断'回落时放量是承接还是出逃'这类日内问题。分时数据覆盖 2026-09-01 起",
+            {"code": S, "trade_date": S}, ["code", "trade_date"]),
     _schema("capital_coverage", "资金面数据覆盖面与最新日期（含是否过期）", {}),
     _schema("capital_facts", "查询资金面事实（ETF 份额/两融/申万资金流等，带 PIT 字段）",
             {"metric": S, "subject": S, "start": S, "end": S,

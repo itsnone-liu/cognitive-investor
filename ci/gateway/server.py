@@ -18,6 +18,7 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspa
 
 from ci.gateway import calendar as cal  # noqa: E402
 from ci.gateway import capobs, decision, screen, tdx  # noqa: E402
+from ci.gateway.cache import SCREEN_CACHE  # noqa: E402
 
 BIND = os.environ.get("CI_GATEWAY_BIND", "100.94.254.42")
 PORT = int(os.environ.get("CI_GATEWAY_PORT", "8770"))
@@ -116,7 +117,7 @@ class Handler(BaseHTTPRequestHandler):
                 v = q.get(k)
                 return float(v) if v not in (None, "") else default
 
-            return screen.screen(
+            params = dict(
                 min_amount_yi=num("min_amount_yi", 0.5),
                 min_bars=int(num("min_bars", 250)),
                 exclude_st=(q.get("exclude_st", "1") != "0"),
@@ -126,6 +127,9 @@ class Handler(BaseHTTPRequestHandler):
                 sort_by=q.get("sort_by", "composite"),
                 limit=int(num("limit", 60)),
                 market=q.get("market") or None)
+            # 同参数单飞 + 短 TTL 缓存（screen 是 CPU 密集，GIL 下并发会互相拖慢）
+            key = (screen.data_stamp(), tuple(sorted(params.items())))
+            return SCREEN_CACHE.get_or_compute(key, lambda: screen.screen(**params))
 
         if path == "/market/days":
             start = q.get("start") or "2000-01-01"

@@ -178,3 +178,22 @@ def _composite(r: dict) -> float:
     if vr:
         score += max(-0.5, min(0.5, (vr - 1) * 0.5))
     return round(score, 3)
+
+def data_stamp() -> str:
+    """数据版本戳：日线目录最新 mtime（秒级），用作缓存键的一部分。
+
+    盘后落新日线 → mtime 变 → 缓存键变 → 旧结果自然失效，
+    不会把"昨天的筛选结果"当今天发出去。
+    """
+    best = 0.0
+    for m in ("sh", "sz"):
+        d = tdx.VIPDOC / m / "lday"
+        try:
+            for f in d.glob("*.day"):
+                mt = f.stat().st_mtime
+                if mt > best:
+                    best = mt
+                break
+        except OSError:
+            continue
+    return f"{int(best)}"
