@@ -146,3 +146,68 @@ def test_sell_after_eod_settle_next_day_allowed(broker: Broker) -> None:
     res = broker.submit("a", OrderRequest("510300", "sell", 100, nxt),
                         today=DAY, submitted_at=f"{DAY}T18:40:00")
     assert res["ok"], res
+
+# ---------------- 通道隔离：T+1 平仓单不能被午盘执行作废 ----------------
+
+def test_noon_exec_does_not_expire_pending_open_order(broker: Broker) -> None:
+    """08:10 下的当日 open 单，在 13:05 exec-noon（只有 pm_open 通道）时必须保持 pending。
+
+    旧的实现不区分通道：13:05 时当日日线还不存在 → get_bar=None → 直接 expired，
+    于是"次日开盘卖出"这类平仓单会在午盘被无声作废，T+1 根本走不出去。
+    """
+    buy_day, sell_day = "2026-12-02", "2026-12-03"
+    broker.submit("a", OrderRequest("510300", "buy", 100, buy_day),
+                  today=buy_day, submitted_at=f"{buy_day}T08:00:00")
+    get_bar, get_prev = bars(4.00, close_px=4.02, prev_close=3.98)
+    broker.execute("a", buy_day, get_bar, get_prev, only="open")
+    broker.settle("a", buy_day, {"510300": 4.02}, unfreeze=True)
+
+    sell = broker.submit("a", OrderRequest("510300", "sell", 100, sell_day),
+                         today=sell_day, submitted_at=f"{sell_day}T08:10:00")
+    assert sell["ok"], sell
+
+    # 13:05：午盘通道执行，只看 pm_open；当日日线尚不存在（get_bar 返回 None）
+    out = broker.execute("a", sell_day, lambda c, d: None, lambda c, d: 4.02,
+                         only="pm_open")
+    assert out["results"] == []
+    row = broker._conn.execute("SELECT status FROM orders WHERE side='sell'").fetchone()
+    assert row["status"] == "pending"
+
+    # 18:30：盘后通道执行 open 单，用当日开盘价成交
+    out2 = broker.execute("a", sell_day, get_bar, get_prev, only="open")
+    assert out2["results"][0]["status"] == "filled"
+    assert broker.positions("a") == []
+
+
+def test_pm_open_order_missed_window_expires_next_day(broker: Broker) -> None:
+    day, nxt = "2026-12-03", "2026-12-04"
+    broker.submit("a", OrderRequest("510300", "buy", 100, day, order_type="pm_open"),
+                  today=day, submitted_at=f"{day}T12:40:00")
+    get_bar, get_prev = bars(4.00, close_px=4.02, prev_close=3.98)
+    out = broker.execute("a", nxt, get_bar, get_prev, only="open")
+    assert out["results"][0]["status"] == "expired"
+    row = broker._conn.execute("SELECT status, reject_reason FROM orders").fetchone()
+    assert "错过当日窗口" in row["reject_reason"]
+
+
+def test_t_plus_1_round_trip_with_real_prices(broker: Broker) -> None:
+    """尾盘买入 → 次日开盘卖出：完整的 T+1 往返（价格、持仓、现金都对得上）。"""
+    d1, d2 = "2026-12-02", "2026-12-03"
+    broker.submit("a", OrderRequest("510300", "buy", 1000, d1, order_type="close"),
+                  today=d1, submitted_at=f"{d1}T14:50:00")
+    broker.execute("a", d1, lambda c, d: {"open": 4.10, "close": 4.15, "high": 4.20, "low": 4.00},
+                   lambda c, d: 4.05, get_meta=lambda c: {"is_st": False},
+                   get_close_price=lambda c, d: 4.15, only="close")
+    broker.settle("a", d1, {"510300": 4.15}, unfreeze=True)
+    pos = broker.positions("a")[0]
+    assert pos["qty"] == 1000 and pos["available_qty"] == 1000      # 次日可卖
+
+    broker.submit("a", OrderRequest("510300", "sell", 1000, d2),
+                  today=d2, submitted_at=f"{d2}T08:10:00")
+    out = broker.execute("a", d2, lambda c, d: {"open": 4.30, "close": 4.28, "high": 4.35, "low": 4.22},
+                         lambda c, d: 4.15, only="open")
+    assert out["results"][0]["status"] == "filled"
+    fill = broker._conn.execute("SELECT * FROM fills ORDER BY id DESC LIMIT 1").fetchone()
+    assert 4.29 < fill["price"] < 4.30                              # 开盘价 - 滑点
+    assert broker.positions("a") == []
+    assert broker.cash("a") > 1_000_000.0                           # 低买高卖，赚了

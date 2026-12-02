@@ -212,8 +212,17 @@ class Broker:
                 get_pm_price: Callable[[str, str], float | None] | None = None,
                 get_meta: Callable[[str], dict] | None = None,
                 marks: dict[str, float] | None = None,
-                get_close_price: Callable[[str, str], float | None] | None = None) -> dict:
-        """在该交易日开盘执行 pending 订单。可重复调用（幂等）。"""
+                get_close_price: Callable[[str, str], float | None] | None = None,
+                only: str | None = None) -> dict:
+        """在该交易日执行 pending 订单。可重复调用（幂等）。
+
+        `only` 限定本条执行通道负责的 order_type：
+          - exec-noon(13:05) -> "pm_open"、exec-tail(15:12) -> "close"、post(18:30) -> "open"。
+        为什么必须分通道：盘中执行时当日的日线还不存在，get_bar 返回 None；旧实现不区分通道，
+        13:05 的午盘执行会把 08:10 下的当日 open 单判成"停牌或无行情数据"直接 expired ——
+        于是"次日开盘卖出"这类 T+1 平仓单在 13:05 就被无声作废了。
+        非本通道、且下单日已经过去的单子（错过了自己的窗口）在这里作废；
+        非本通道但当日的单子跳过，等它自己的通道来执行。"""
         # trade_date <= 当日：节假日/停牌顺延到下一个真正有行情的交易日，
         # 超过 MAX_CARRY_DAYS 仍未成交则作废（不允许订单无限期挂着）。
         pending = self._conn.execute(
@@ -223,6 +232,14 @@ class Broker:
 
         results = []
         for od in pending:
+            otype = dict(od).get("order_type") or "open"
+            if only is not None and otype != only:
+                if od["trade_date"] < trade_date:
+                    self._set_status(od["id"], "expired",
+                                     f"{otype} 单错过当日窗口（trade_date={od['trade_date']}）")
+                    results.append({"order_id": od["id"], "status": "expired",
+                                    "reason": f"missed {otype} window"})
+                continue
             carried = _days_between(od["trade_date"], trade_date)
             if carried > MAX_CARRY_DAYS:
                 self._set_status(od["id"], "expired",
@@ -236,7 +253,6 @@ class Broker:
                 self._set_status(od["id"], "filled")
                 continue
 
-            otype = dict(od).get("order_type")
             bar = get_bar(od["code"], trade_date)
             if not bar and otype in ("pm_open", "close"):
                 # 盘中当日日线尚不存在，属正常；成交价走对应分钟价（13:00 / 15:00）

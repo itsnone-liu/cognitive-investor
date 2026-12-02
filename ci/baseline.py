@@ -51,7 +51,7 @@ def run(app: App, trade_date: str, *, dry_run: bool = False) -> dict:
     ensure(app)
     acct = BASELINE_ACCOUNT
     # 先结算当日（按当日开盘价执行到期订单），再决定下一步调仓
-    settle = execute_pending(app, trade_date, account_id=acct)
+    settle = execute_pending(app, trade_date, account_id=acct, only="open")
     state = app.broker.state(acct)
     cash = state["cash"]
     positions = {p["code"]: p for p in state["positions"]}

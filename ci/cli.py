@@ -161,15 +161,15 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.cmd == "exec-tail":
         ensure_account(app)
-        # 盘中结算不解冻（T+1）：当日买入的份额当日不可卖
-        res = execute_pending(app, today, unfreeze=False)
+        # 盘中结算不解冻（T+1）：当日买入的份额当日不可卖；只处理 close 通道
+        res = execute_pending(app, today, unfreeze=False, only="close")
         _print({"tail_execution": res})
         return 0
 
     if args.cmd == "exec-noon":
         ensure_account(app)
-        # 同上：盘中结算不解冻，避免 13:00 买入的票当天被卖掉
-        res = execute_pending(app, today, unfreeze=False)
+        # 同上：盘中结算不解冻，避免 13:00 买入的票当天被卖掉；只处理 pm_open 通道
+        res = execute_pending(app, today, unfreeze=False, only="pm_open")
         _print({"noon_execution": res})
         return 0
 
@@ -177,7 +177,8 @@ def main(argv: list[str] | None = None) -> int:
         ensure_account(app)
         freshness = _safe_freshness(app)
         if not args.skip_execute:
-            _print({"execution": execute_pending(app, today)})
+            # 盘后只执行 open 通道（当日 09:25 前的次日/当日开盘单，以及顺延过来的旧单）
+            _print({"execution": execute_pending(app, today, only="open")})
         text = prompts.TASK_POST_MARKET.format(
             trade_date=today, now=datetime.now().isoformat(timespec="minutes"),
             market_through=(freshness.get("market") or {}).get("index_last_date", "未知"))
