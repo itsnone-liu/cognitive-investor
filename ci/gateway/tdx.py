@@ -227,7 +227,7 @@ def _rec(r: tuple) -> dict:
             "close": c / 100, "amount": amt, "volume": vol}
 
 
-def breadth(day: str | None = None, *, markets: tuple[str, ...] = ("sh", "sz")) -> dict:
+def breadth(day: str | None = None, *, markets: tuple[str, ...] = ("sh", "sz", "bj")) -> dict:
     """复算某交易日（默认最新有数据日）的 A 股宽度。
 
     只统计主市场里有当日成交的股票（停牌/无成交跳过）；ST 用名称缓存里 is_st 判定，
@@ -321,7 +321,7 @@ def breadth(day: str | None = None, *, markets: tuple[str, ...] = ("sh", "sz")) 
         "limit_up": limit_up, "limit_down": limit_down,
         "universe": n, "stale_or_suspended": suspended, "no_prev_close": no_prev,
         "by_market": per_market,
-        "method": "tdx vipdoc lday 全样本复算：advancers=close>prev_close；"
+        "method": "tdx vipdoc lday 全样本（沪深北）复算：advancers=close>prev_close；"
                   "limit_up=close 达 prev_close*(1+涨跌幅限制)（容差 0.005）",
         "as_of": datetime.now().isoformat(timespec="seconds"),
     }
