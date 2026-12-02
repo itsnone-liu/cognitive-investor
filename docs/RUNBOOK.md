@@ -46,6 +46,21 @@ python3 /root/project/workspace/a-share-clean/sync_vipdoc_daily.py --tdx-dir /ro
 判断标准：`/health` 里 `market.index_last_date` 应为最近交易日；
 `capital_data_through` 落后超过 3 天要告警。`margin_fin_balance` 天然滞后 1 个交易日。
 
+### 口径校验说"存在偏差"
+
+先看 `/var/lib/ci-data/noon_probe/verify_<日期>.json` 的 `official_error` 与 `ratio`：
+
+```bash
+# 官方口径（本地日线全样本复算；日线约 18:00 落盘，之后才有当日数据）
+TOK=$(grep -oP '(?<=CI_GATEWAY_TOKEN=).*' /etc/cognitive-investor/gateway.env)
+curl -s -H "Authorization: Bearer $TOK" \
+  "http://100.94.254.42:8770/market/breadth?date=20261202"
+```
+
+- `available: false` → 日线还没落盘（或同步失败），**不是**口径偏差，等 21:10 那次重跑；
+- `ratio.advancers` 偏离 1 超过 2% → 再看是分时侧（15:08 快照）还是日线侧异常；
+- 若日线侧 `universe` 明显小于 5000 → `sync_vipdoc_daily.py` 没跑全，先补数据。
+
 ### 网关不可达
 
 ```bash
