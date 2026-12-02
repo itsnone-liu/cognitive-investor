@@ -79,6 +79,7 @@ class ToolBox:
         h["market_screen"] = self._market_screen
         h["capital_coverage"] = lambda: self.gw.capital_coverage()
         h["intraday_profile"] = self._intraday_profile
+        h["intraday_snapshot"] = self._intraday_snapshot
         h["capital_facts"] = lambda metric=None, subject=None, start=None, end=None, \
             as_of=None, limit=500: self.gw.capital_facts(
                 metric=metric, subject=subject, start=start, end=end, as_of=as_of, limit=limit)
@@ -124,6 +125,51 @@ class ToolBox:
         self.cog.update_problem(problem_id, **fields)
         return {"updated": problem_id}
 
+
+    def _intraday_snapshot(self, trade_date: str) -> dict:
+        """当日盘中午间快照：涨跌家数、涨停数、指数与五个标的的上午量价摘要。
+
+        数据由 /opt/tdxrec/noon_probe.py 在 11:32 写入 intraday_snapshot / intraday_minute。
+        只覆盖上午（09:30-11:29），13:00 之后的数据不在其中。
+        """
+        try:
+            snap = self.cog.conn.execute(
+                "SELECT * FROM intraday_snapshot WHERE trade_date=? ORDER BY captured_at DESC LIMIT 1",
+                (trade_date,)).fetchone()
+        except Exception:  # noqa: BLE001
+            snap = None
+        if not snap:
+            return {"ok": False, "reason": "当日无午盘快照",
+                    "note": "午盘探针在 11:32 采集；若当日非交易日或采集失败则无数据"}
+        rows = self.cog.conn.execute(
+            "SELECT code,name,MAX(hm) last_hm,COUNT(*) n FROM intraday_minute"
+            " WHERE trade_date=? GROUP BY code", (trade_date,)).fetchall()
+        last_px = {}
+        for r in rows:
+            v = self.cog.conn.execute(
+                "SELECT price,vol FROM intraday_minute WHERE trade_date=? AND code=? AND hm=?",
+                (trade_date, r["code"], r["last_hm"])).fetchone()
+            if v:
+                last_px[r["code"]] = {"price": v["price"], "vol": v["vol"], "at": r["last_hm"]}
+        detail = {}
+        try:
+            detail = json.loads(snap["payload_json"] or "{}")
+        except Exception:  # noqa: BLE001
+            detail = {}
+        return {
+            "ok": True,
+            "trade_date": trade_date,
+            "captured_at": snap["captured_at"],
+            "label": snap["label"],
+            "advancers": snap["advancers"],
+            "limit_up": snap["limit_up"],
+            "index_px": snap["index_px"],
+            "bars": {r["code"]: {"name": r["name"], "n": r["n"], "last_hm": r["last_hm"],
+                                 **(last_px.get(r["code"]) or {})} for r in rows},
+            "session_detail": detail,
+            "caveat": "只含上午 09:30-11:29 的分钟级采样；涨跌家数/涨停数为 11:29 时点值，"
+                      "不是全天值；无买卖盘口（盘口暂不采集）",
+        }
 
     def _intraday_profile(self, code: str, trade_date: str) -> dict:
         """某标的某交易日的分时量能结构（只读本地 intraday_minute 表）。
@@ -221,7 +267,7 @@ class ToolBox:
         return {"decision_id": did}
 
     def _order_submit(self, code: str, side: str, qty: int, trade_date: str,
-                      decision_id: str, reason: str = "") -> dict:
+                      decision_id: str, reason: str = "", order_type: str = "open") -> dict:
         if not decision_id:
             raise ValueError("必须先 decision_seal 再下单：没有事前决策封存不允许交易")
         row = self.cog.conn.execute("SELECT id, falsifier FROM decisions WHERE id=?",
@@ -233,7 +279,7 @@ class ToolBox:
         res = self.broker.submit(self.account_id,
                                  OrderRequest(code=str(code).zfill(6), side=side, qty=int(qty),
                                               trade_date=trade_date, decision_id=decision_id,
-                                              reason=reason),
+                                              reason=reason, order_type=order_type),
                                  today=self.today)
         return res
 
@@ -273,6 +319,10 @@ SCHEMAS = [
             "某标的某日的分时量能结构（5分钟K线+上下午量比+日内高点后四段量能+尾盘30分钟量比）。"
             "用于判断'回落时放量是承接还是出逃'这类日内问题。分时数据覆盖 2026-09-01 起",
             {"code": S, "trade_date": S}, ["code", "trade_date"]),
+    _schema("intraday_snapshot",
+            "当日午盘快照（11:32 采集）：A股上涨家数、涨停家数、创业板指/上证指数与三只ETF的"
+            "上午量价摘要。用于午盘决策时判断当日上午的大势与资金结构",
+            {"trade_date": S}, ["trade_date"]),
     _schema("capital_coverage", "资金面数据覆盖面与最新日期（含是否过期）", {}),
     _schema("capital_facts", "查询资金面事实（ETF 份额/两融/申万资金流等，带 PIT 字段）",
             {"metric": S, "subject": S, "start": S, "end": S,
@@ -344,8 +394,13 @@ SCHEMAS = [
              "falsifier": S, "alternatives": {"type": "array", "items": {"type": "object"}},
              "evidence_ids": SL, "cognitive_version": S},
             ["trade_date", "thesis", "chosen", "falsifier"]),
-    _schema("order_submit", "提交模拟订单（只能作用于未来交易日；必须有 decision_id）",
+    _schema("order_submit",
+            "提交模拟订单（必须有 decision_id）。order_type=open 表示按该交易日开盘价、"
+            "须在前一日或当日 09:25 前提交；order_type=pm_open 表示午盘单，"
+            "trade_date 填今天、11:25-12:55 提交，按今天 13:00 开盘价成交",
             {"code": S, "side": {"type": "string", "enum": ["buy", "sell"]},
-             "qty": I, "trade_date": S, "decision_id": S, "reason": S},
+             "qty": I, "trade_date": S, "decision_id": S, "reason": S,
+             "order_type": {"type": "string", "enum": ["open", "pm_open"],
+                            "description": "默认 open（次日/当日开盘价）；pm_open=午盘当日 13:00 成交"}},
             ["code", "side", "qty", "trade_date", "decision_id"]),
 ]

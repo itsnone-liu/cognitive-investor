@@ -39,6 +39,9 @@ def main(argv: list[str] | None = None) -> int:
     pm.add_argument("--date", default=None)
     pm.add_argument("--no-execute", action="store_true", help="不执行待执行订单")
 
+    nn = sub.add_parser("noon", help="午盘任务（11:30-12:55，基于上午数据做下午计划）")
+    nn.add_argument("--date", default=None)
+
     po = sub.add_parser("post-market", help="盘后任务")
     po.add_argument("--date", default=None)
     po.add_argument("--skip-execute", action="store_true",
@@ -47,18 +50,21 @@ def main(argv: list[str] | None = None) -> int:
     rs = sub.add_parser("research", help="专题研究")
     rs.add_argument("--problem", required=True)
 
+    en = sub.add_parser("exec-noon", help="午盘成交：执行今日 pm_open 单（按 13:00 开盘价）")
+    en.add_argument("--date", default=None)
+
     ex = sub.add_parser("exec-orders", help="单独执行某交易日的待执行订单")
     ex.add_argument("--date", required=True)
 
     tk = sub.add_parser("tick", help="调度器入口：到点执行某个阶段（幂等，非交易日跳过）")
-    tk.add_argument("--stage", required=True, choices=("pre_market", "post_market"))
+    tk.add_argument("--stage", required=True, choices=("pre_market", "noon", "post_market"))
     tk.add_argument("--force", action="store_true", help="当天已完成也重跑")
 
     sub.add_parser("status", help="汇总：账户/数据/最近运行/认识演化")
     sub.add_parser("usage", help="当日模型用量与切换统计")
 
     wd = sub.add_parser("watchdog", help="看门狗：检查当日任务是否按时完成，缺失则告警")
-    wd.add_argument("--stage", required=True, choices=("pre_market", "post_market"))
+    wd.add_argument("--stage", required=True, choices=("pre_market", "noon", "post_market"))
 
     rp = sub.add_parser("report", help="生成实验日报")
     rp.add_argument("--date", default=None)
@@ -125,6 +131,21 @@ def main(argv: list[str] | None = None) -> int:
             capital_through=freshness.get("capital_data_through", "未知"))
         _print(app.runner.run(task_type="pre_market", trade_date=today,
                               task_text=text, freshness=freshness))
+        return 0
+
+    if args.cmd == "noon":
+        ensure_account(app)
+        freshness = _safe_freshness(app)
+        text = prompts.TASK_NOON.format(
+            trade_date=today, now=datetime.now().isoformat(timespec="minutes"))
+        _print(app.runner.run(task_type="noon", trade_date=today,
+                              task_text=text, freshness=freshness))
+        return 0
+
+    if args.cmd == "exec-noon":
+        ensure_account(app)
+        res = execute_pending(app, today)
+        _print({"noon_execution": res})
         return 0
 
     if args.cmd == "post-market":
@@ -325,7 +346,8 @@ def _tick(app: App, stage: str, *, force: bool = False) -> int:
     # 时间窗守卫：盘前必须在开盘前跑完，盘后必须在收盘后跑。
     # 否则会用当日收盘数据补做"盘前决策"，污染"事前封存"的实验前提。
     now_hm = datetime.now().strftime("%H:%M")
-    windows = {"pre_market": ("00:00", "09:25"), "post_market": ("15:00", "23:59")}
+    windows = {"pre_market": ("00:00", "09:25"), "noon": ("11:25", "12:55"),
+               "post_market": ("15:00", "23:59")}
     lo, hi = windows[stage]
     if not (lo <= now_hm <= hi):
         print(json.dumps({"ok": True, "skipped": True,
@@ -345,7 +367,7 @@ def _tick(app: App, stage: str, *, force: bool = False) -> int:
 
     # post_market 也要执行 execute_pending：此时当日 pending 已由 pre_market 处理完，
     # 这里主要作用是结算 NAV（幂等，不会重复成交）。
-    cmd = {"pre_market": "pre-market", "post_market": "post-market"}[stage]
+    cmd = {"pre_market": "pre-market", "noon": "noon", "post_market": "post-market"}[stage]
     return main([cmd, "--date", today])
 
 

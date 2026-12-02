@@ -118,6 +118,9 @@ class Broker:
 
     # ---------------- ordering ----------------
     OPEN_CUTOFF = "09:25"   # 集合竞价前。过此时间不得再对当日下单。
+    # 2026-11-30: 午盘通道——11:25~12:55 提交的当日 pm_open 单，按 13:00 开盘价成交
+    PM_OPEN_START = "11:25"
+    PM_OPEN_CUTOFF = "12:55"
 
     def submit(self, account_id: str, order: OrderRequest, *, today: str,
                submitted_at: str | None = None) -> dict:
@@ -140,6 +143,11 @@ class Broker:
         now_hm = (submitted_at or _now_same_day(today))[-8:-3]
         if not _is_tradable_date(order.trade_date, today):
             reasons.append(f"trade_date {order.trade_date} 早于今天 {today}（禁止时间穿越）")
+        elif order.trade_date == today and order.order_type == "pm_open":
+            # 午盘单：只在 11:25~12:55 之间接受，13:00 开盘价成交
+            if not (self.PM_OPEN_START <= now_hm < self.PM_OPEN_CUTOFF):
+                reasons.append(
+                    f"pm_open 单只能在 {self.PM_OPEN_START}-{self.PM_OPEN_CUTOFF} 提交，当前 {now_hm}")
         elif order.trade_date == today and now_hm >= self.OPEN_CUTOFF:
             reasons.append(f"当日订单必须在 {self.OPEN_CUTOFF} 前提交，当前 {now_hm}")
         if order.side not in ("buy", "sell"):
@@ -173,6 +181,7 @@ class Broker:
     # ---------------- execution ----------------
     def execute(self, account_id: str, trade_date: str, get_bar: BarFn,
                 get_prev_close: Callable[[str, str], float | None],
+                get_pm_price: Callable[[str, str], float | None] | None = None,
                 get_meta: Callable[[str], dict] | None = None,
                 marks: dict[str, float] | None = None) -> dict:
         """在该交易日开盘执行 pending 订单。可重复调用（幂等）。"""
@@ -199,13 +208,17 @@ class Broker:
                 continue
 
             bar = get_bar(od["code"], trade_date)
-            if not bar:
+            if not bar and (dict(od).get("order_type") == "pm_open"):
+                # 午盘单：盘中当日日线尚不存在，属正常；成交价走 13:00 分钟价
+                bar = None
+            elif not bar:
                 self._set_status(od["id"], "expired", "停牌或无行情数据")
                 results.append({"order_id": od["id"], "status": "expired", "reason": "无行情"})
                 continue
 
             res = self._try_fill(account_id, dict(od), bar, trade_date,
-                                 get_prev_close, get_meta, marks or {})
+                                 get_prev_close, get_meta, marks or {},
+                                 get_pm_price=get_pm_price)
             results.append(res)
 
         self._conn.commit()
@@ -214,9 +227,21 @@ class Broker:
     def _try_fill(self, account_id: str, od: dict, bar: dict, trade_date: str,
                   get_prev_close: Callable[[str, str], float | None],
                   get_meta: Callable[[str], dict] | None,
-                  marks: dict[str, float]) -> dict:
+                  marks: dict[str, float],
+                  get_pm_price: Callable[[str, str], float | None] | None = None) -> dict:
         code, side, qty = od["code"], od["side"], int(od["qty"])
-        open_px = float(bar["open"])
+        if dict(od).get("order_type") == "pm_open":
+            # 午盘单按 13:00 开盘价成交；取不到价就拒单，绝不回退到早盘开盘价
+            px = get_pm_price(code, trade_date) if get_pm_price else None
+            if not px or px <= 0:
+                self._set_status(od["id"], "rejected", "13:00 价格不可用，pm_open 单拒绝成交")
+                return {"order_id": od["id"], "status": "rejected", "reason": "无13:00价"}
+            open_px = float(px)
+        else:
+            if not bar:
+                self._set_status(od["id"], "expired", "停牌或无行情数据")
+                return {"order_id": od["id"], "status": "expired", "reason": "无行情"}
+            open_px = float(bar["open"])
         if open_px <= 0:
             self._set_status(od["id"], "rejected", "开盘价异常")
             return {"order_id": od["id"], "status": "rejected", "reason": "开盘价异常"}

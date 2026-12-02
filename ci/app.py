@@ -94,8 +94,22 @@ def execute_pending(app: App, trade_date: str, account_id: str | None = None) ->
         if bar:
             marks[p["code"]] = bar["close"]
 
+    def get_pm_price(code: str, day: str) -> float | None:
+        """13:00 开盘价：读 ci.db.intraday_minute 里 13:00 那根分钟（由 13:02 的 root 探针写入）。
+
+        不跨用户调用 TDX：investor 无权执行 /opt/tdxrec 的 venv。
+        取不到就返回 None —— 上层据此拒单，绝不猜价。
+        """
+        try:
+            row = app.broker._conn.execute(
+                "SELECT price FROM intraday_minute WHERE code=? AND trade_date=? AND hm>=? "
+                "ORDER BY hm LIMIT 1", (code, day, "13:00")).fetchone()
+            return float(row["price"]) if row and row["price"] else None
+        except Exception:  # noqa: BLE001
+            return None
+
     res = app.broker.execute(acct, trade_date, get_bar, prev_close,
-                             get_meta=get_meta, marks=marks)
+                             get_meta=get_meta, marks=marks, get_pm_price=get_pm_price)
     closes = {}
     for code in {p["code"] for p in app.broker.positions(acct)}:
         bar = get_bar(code, trade_date)
