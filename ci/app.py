@@ -69,7 +69,8 @@ def ensure_account(app: App, initial_cash: float | None = None) -> None:
         pass  # 已存在
 
 
-def execute_pending(app: App, trade_date: str, account_id: str | None = None) -> dict:
+def execute_pending(app: App, trade_date: str, account_id: str | None = None,
+                    *, unfreeze: bool = True) -> dict:
     """在该交易日开盘执行待执行订单，然后收盘结算。
 
     行情通过网关获取（本机或远程都一样），不直接读本地文件——
@@ -108,12 +109,32 @@ def execute_pending(app: App, trade_date: str, account_id: str | None = None) ->
         except Exception:  # noqa: BLE001
             return None
 
+    def get_close_price(code: str, day: str) -> float | None:
+        """15:00 收盘价（收盘集合竞价成交价）：读 ci.db.intraday_minute 里 15:00 那根分钟。
+
+        由 /opt/tdxrec/tdx_store.py 在 15:05 落库；取不到就返回 None —— 上层拒单，
+        绝不回退到开盘价或现价。
+        """
+        # TDX 分时的末根 bar（标签 14:59）已经包含 14:57-15:00 收盘集合竞价的成交，
+        # 实测 510300/510050/159915 在 11-27、12-01 两日末根价 × 10 与官方日线收盘完全一致，
+        # A 股分时没有独立的 15:00 标签。所以取「当日最后一根 bar」，且要求它确实到 14:57 之后。
+        try:
+            row = app.broker._conn.execute(
+                "SELECT hm, price FROM intraday_minute WHERE code=? AND trade_date=? "
+                "AND hm>=? ORDER BY hm DESC LIMIT 1", (code, day, "14:57")).fetchone()
+            if not row or not row["price"]:
+                return None
+            return float(row["price"])
+        except Exception:  # noqa: BLE001
+            return None
+
     res = app.broker.execute(acct, trade_date, get_bar, prev_close,
-                             get_meta=get_meta, marks=marks, get_pm_price=get_pm_price)
+                             get_meta=get_meta, marks=marks, get_pm_price=get_pm_price,
+                             get_close_price=get_close_price)
     closes = {}
     for code in {p["code"] for p in app.broker.positions(acct)}:
         bar = get_bar(code, trade_date)
         if bar:
             closes[code] = bar["close"]
-    settle = app.broker.settle(acct, trade_date, closes)
+    settle = app.broker.settle(acct, trade_date, closes, unfreeze=unfreeze)
     return {"execution": res, "settlement": settle}

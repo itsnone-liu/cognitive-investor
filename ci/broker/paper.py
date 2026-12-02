@@ -74,7 +74,10 @@ class OrderRequest:
     def key(self) -> str:
         if self.idempotency_key:
             return self.idempotency_key
-        return f"{self.code}:{self.side}:{self.qty}:{self.trade_date}:{self.decision_id}"
+        base = f"{self.code}:{self.side}:{self.qty}:{self.trade_date}:{self.decision_id}"
+        # 通道不同就是不同的单：否则同标的同数量的 close 单会"吞掉"后一张 open/pm_open 单，
+        # 幂等去重会直接返回上一张的状态，连窗口规则都不再校验。
+        return base if self.order_type == "open" else f"{base}:{self.order_type}"
 
 
 class Broker:
@@ -86,6 +89,14 @@ class Broker:
         self._conn.row_factory = sqlite3.Row
         self._conn.executescript(SCHEMA)
         self._conn.commit()
+        self._ensure_column("fills", "bar_close", "REAL")
+
+    def _ensure_column(self, table: str, column: str, decl: str) -> None:
+        """轻量迁移：老库补列，不改历史行。"""
+        cols = {r[1] for r in self._conn.execute(f"PRAGMA table_info({table})")}
+        if column not in cols:
+            self._conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} {decl}")
+            self._conn.commit()
 
     # ---------------- account ----------------
     def create_account(self, account_id: str, name: str, initial_cash: float | None = None) -> None:
@@ -121,6 +132,11 @@ class Broker:
     # 2026-11-30: 午盘通道——11:25~12:55 提交的当日 pm_open 单，按 13:00 开盘价成交
     PM_OPEN_START = "11:25"
     PM_OPEN_CUTOFF = "12:55"
+    # 2026-12-02: 尾盘通道——14:45~14:56 提交的当日 close 单，按 15:00 收盘价（收盘
+    # 集合竞价结果）成交。决策时最多看到 14:45 前后的数据，而成交价在 15:00 才产生，
+    # 因此不存在"看收盘价做收盘价"的穿越；当日买入当日不可卖（T+1）。
+    CLOSE_START = "14:45"
+    CLOSE_CUTOFF = "14:56"
 
     def submit(self, account_id: str, order: OrderRequest, *, today: str,
                submitted_at: str | None = None) -> dict:
@@ -148,8 +164,15 @@ class Broker:
             if not (self.PM_OPEN_START <= now_hm < self.PM_OPEN_CUTOFF):
                 reasons.append(
                     f"pm_open 单只能在 {self.PM_OPEN_START}-{self.PM_OPEN_CUTOFF} 提交，当前 {now_hm}")
+        elif order.trade_date == today and order.order_type == "close":
+            # 尾盘单：只在 14:45~14:56 之间接受，15:00 收盘价成交
+            if not (self.CLOSE_START <= now_hm < self.CLOSE_CUTOFF):
+                reasons.append(
+                    f"close 单只能在 {self.CLOSE_START}-{self.CLOSE_CUTOFF} 提交，当前 {now_hm}")
         elif order.trade_date == today and now_hm >= self.OPEN_CUTOFF:
             reasons.append(f"当日订单必须在 {self.OPEN_CUTOFF} 前提交，当前 {now_hm}")
+        if order.order_type == "close" and order.trade_date != today:
+            reasons.append(f"close 单只能作用于当日，trade_date={order.trade_date} 今天={today}")
         if order.side not in ("buy", "sell"):
             reasons.append(f"side 非法: {order.side}")
         if order.qty <= 0:
@@ -161,9 +184,14 @@ class Broker:
             "SELECT qty, available_qty FROM positions WHERE account_id=? AND code=?",
             (account_id, order.code)).fetchone()
         if order.side == "sell":
+            # T+1 在此处硬约束：只能卖「可卖数量」，当日买入的股份 available_qty=0，
+            # 因此尾盘/午盘通道也无法把当天买到的票当天卖掉。
             held = pos["qty"] if pos else 0
-            if order.qty > held:
-                reasons.append(f"卖出 {order.qty} 超过持仓 {held}")
+            available = pos["available_qty"] if pos else 0
+            if order.qty > available:
+                reasons.append(
+                    f"卖出 {order.qty} 超过可卖数量 {available}（持仓 {held}，"
+                    f"T+1：当日买入部分当日不可卖）")
 
         order_id = f"{account_id}:{order.trade_date}:{order.code}:{order.side}:{abs(hash(key)) % 10**10}"
         status = "pending" if not reasons else "rejected"
@@ -183,7 +211,8 @@ class Broker:
                 get_prev_close: Callable[[str, str], float | None],
                 get_pm_price: Callable[[str, str], float | None] | None = None,
                 get_meta: Callable[[str], dict] | None = None,
-                marks: dict[str, float] | None = None) -> dict:
+                marks: dict[str, float] | None = None,
+                get_close_price: Callable[[str, str], float | None] | None = None) -> dict:
         """在该交易日开盘执行 pending 订单。可重复调用（幂等）。"""
         # trade_date <= 当日：节假日/停牌顺延到下一个真正有行情的交易日，
         # 超过 MAX_CARRY_DAYS 仍未成交则作废（不允许订单无限期挂着）。
@@ -207,9 +236,10 @@ class Broker:
                 self._set_status(od["id"], "filled")
                 continue
 
+            otype = dict(od).get("order_type")
             bar = get_bar(od["code"], trade_date)
-            if not bar and (dict(od).get("order_type") == "pm_open"):
-                # 午盘单：盘中当日日线尚不存在，属正常；成交价走 13:00 分钟价
+            if not bar and otype in ("pm_open", "close"):
+                # 盘中当日日线尚不存在，属正常；成交价走对应分钟价（13:00 / 15:00）
                 bar = None
             elif not bar:
                 self._set_status(od["id"], "expired", "停牌或无行情数据")
@@ -218,7 +248,8 @@ class Broker:
 
             res = self._try_fill(account_id, dict(od), bar, trade_date,
                                  get_prev_close, get_meta, marks or {},
-                                 get_pm_price=get_pm_price)
+                                 get_pm_price=get_pm_price,
+                                 get_close_price=get_close_price)
             results.append(res)
 
         self._conn.commit()
@@ -228,9 +259,17 @@ class Broker:
                   get_prev_close: Callable[[str, str], float | None],
                   get_meta: Callable[[str], dict] | None,
                   marks: dict[str, float],
-                  get_pm_price: Callable[[str, str], float | None] | None = None) -> dict:
+                  get_pm_price: Callable[[str, str], float | None] | None = None,
+                  get_close_price: Callable[[str, str], float | None] | None = None) -> dict:
         code, side, qty = od["code"], od["side"], int(od["qty"])
-        if dict(od).get("order_type") == "pm_open":
+        if dict(od).get("order_type") == "close":
+            # 尾盘单按 15:00 收盘价（收盘集合竞价结果）成交；取不到就拒单，绝不用别的价
+            px = get_close_price(code, trade_date) if get_close_price else None
+            if not px or px <= 0:
+                self._set_status(od["id"], "rejected", "收盘价不可用（当日末根分钟缺失），close 单拒绝成交")
+                return {"order_id": od["id"], "status": "rejected", "reason": "无收盘价"}
+            open_px = float(px)
+        elif dict(od).get("order_type") == "pm_open":
             # 午盘单按 13:00 开盘价成交；取不到价就拒单，绝不回退到早盘开盘价
             px = get_pm_price(code, trade_date) if get_pm_price else None
             if not px or px <= 0:
@@ -300,17 +339,23 @@ class Broker:
             if not held or held["qty"] < qty:
                 self._set_status(od["id"], "rejected", "持仓不足")
                 return {"order_id": od["id"], "status": "rejected", "reason": "position"}
+            if int(held.get("available_qty", 0)) < qty:
+                self._set_status(od["id"], "rejected",
+                                 f"T+1：可卖 {held.get('available_qty', 0)} < 卖出 {qty}")
+                return {"order_id": od["id"], "status": "rejected", "reason": "t_plus_1"}
             new_cash = cash + gross - commission - transfer_fee - stamp
 
         self._conn.execute(
             "INSERT INTO fills(order_id,account_id,trade_date,code,side,qty,price,gross,"
-            "commission,stamp_duty,transfer_fee,slippage_cost,net_cash_flow,executed_at,bar_open)"
-            " VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            "commission,stamp_duty,transfer_fee,slippage_cost,net_cash_flow,executed_at,bar_open,"
+            "bar_close) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
             (od["id"], account_id, trade_date, code, side, qty, price, gross,
              commission, stamp, transfer_fee, slippage_cost,
              (-(gross + commission + transfer_fee) if side == "buy"
               else gross - commission - transfer_fee - stamp),
-             _now(), open_px))
+             _now(),
+             float(bar["open"]) if bar else None,
+             open_px if od.get("order_type") == "close" else None))
         self._conn.execute(
             "INSERT INTO cash_ledger(account_id,trade_date,kind,amount,balance_after,ref,created_at)"
             " VALUES(?,?,?,?,?,?,?)",
@@ -351,12 +396,20 @@ class Broker:
                     (new_qty, new_qty, _now(), account_id, code))
 
     # ---------------- EOD settlement ----------------
-    def settle(self, account_id: str, trade_date: str, closes: dict[str, float]) -> dict:
-        """T+1 解冻 + 收盘估值 + NAV/回撤。幂等。"""
-        with self._conn:
-            self._conn.execute(
-                "UPDATE positions SET available_qty=qty, updated_at=? WHERE account_id=?",
-                (_now(), account_id))
+    def settle(self, account_id: str, trade_date: str, closes: dict[str, float],
+               *, unfreeze: bool = True) -> dict:
+        """收盘估值 + NAV/回撤（幂等）。`unfreeze` 控制是否执行 T+1 解冻。
+
+        `unfreeze=True`（盘后结算）→ available_qty=qty：当日买入的份额「下一个交易日」
+        起可卖，这也是次日下单时的可卖口径。
+        `unfreeze=False`（盘中结算：午盘 13:05 / 尾盘 15:12）→ 不动 available_qty，
+        否则当日买入会在盘中就被解冻，尾盘通道就能把 13:00 买到的票 15:00 卖掉，T+1 被架空。
+        """
+        if unfreeze:
+            with self._conn:
+                self._conn.execute(
+                    "UPDATE positions SET available_qty=qty, updated_at=? WHERE account_id=?",
+                    (_now(), account_id))
         positions = self.positions(account_id)
         mv = 0.0
         detail = []

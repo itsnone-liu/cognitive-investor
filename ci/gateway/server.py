@@ -75,6 +75,11 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/market/freshness":
             return tdx.dataset_freshness()
 
+        if path == "/market/breadth":
+            # 官方口径复算（本地日线全样本）：上涨/下跌/涨停/跌停家数。
+            # 日线在盘后约 18:00 落盘，因此该端点只对「已收盘且有日线」的日期有效。
+            return tdx.breadth(q.get("date") or None)
+
         if path == "/market/bars":
             code = q.get("code")
             if not code:

@@ -167,8 +167,10 @@ class ToolBox:
             "bars": {r["code"]: {"name": r["name"], "n": r["n"], "last_hm": r["last_hm"],
                                  **(last_px.get(r["code"]) or {})} for r in rows},
             "session_detail": detail,
-            "caveat": "只含上午 09:30-11:29 的分钟级采样；涨跌家数/涨停数为 11:29 时点值，"
-                      "不是全天值；无买卖盘口（盘口暂不采集）",
+            "caveat": ("分钟级采样的时点值（label=" + str(snap["label"]) +
+                       "，采集于 " + str(snap["captured_at"]) +
+                       "）：am=11:32、tail=14:49、pm=15:08。涨跌家数/涨停数是采集时点值，"
+                       "不是收盘终值；无买卖盘口（盘口暂不采集）"),
         }
 
     def _intraday_profile(self, code: str, trade_date: str) -> dict:
@@ -397,10 +399,13 @@ SCHEMAS = [
     _schema("order_submit",
             "提交模拟订单（必须有 decision_id）。order_type=open 表示按该交易日开盘价、"
             "须在前一日或当日 09:25 前提交；order_type=pm_open 表示午盘单，"
-            "trade_date 填今天、11:25-12:55 提交，按今天 13:00 开盘价成交",
+            "trade_date 填今天、11:25-12:55 提交，按今天 13:00 开盘价成交；"
+            "order_type=close 表示尾盘单，trade_date 填今天、14:45-14:56 提交，"
+            "按今天 15:00 收盘价（收盘集合竞价）成交。T+1：当日买入的份额当日不可卖。",
             {"code": S, "side": {"type": "string", "enum": ["buy", "sell"]},
              "qty": I, "trade_date": S, "decision_id": S, "reason": S,
-             "order_type": {"type": "string", "enum": ["open", "pm_open"],
-                            "description": "默认 open（次日/当日开盘价）；pm_open=午盘当日 13:00 成交"}},
+             "order_type": {"type": "string", "enum": ["open", "pm_open", "close"],
+                            "description": "默认 open（次日/当日开盘价）；pm_open=午盘当日 13:00 成交；"
+                                           "close=尾盘当日 15:00 收盘价成交（14:45-14:56 提交）"}},
             ["code", "side", "qty", "trade_date", "decision_id"]),
 ]

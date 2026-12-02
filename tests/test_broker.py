@@ -55,7 +55,7 @@ def test_reject_non_lot(broker: Broker) -> None:
 def test_reject_oversell(broker: Broker) -> None:
     res = broker.submit("a", OrderRequest("600519", "sell", 100, "2026-11-03"), today="2026-11-02")
     assert not res["ok"]
-    assert "超过持仓" in res["reject_reason"]
+    assert "超过可卖数量" in res["reject_reason"]   # T+1：无可卖数量时拒绝
 
 
 def test_idempotent_submit(broker: Broker) -> None:
