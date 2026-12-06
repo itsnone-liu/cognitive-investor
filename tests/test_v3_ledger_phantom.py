@@ -107,7 +107,7 @@ def test_cross_channel_rotation_rejected_at_decision_time(broker: Broker) -> Non
                       today=D2, submitted_at=f"{D2}T11:33:00", ref_price=PX)
     assert r["ok"] is False
     assert "回款未到账" in r["reject_reason"]
-    assert "同一通道" in r["reject_reason"]
+    assert "更晚成交" in r["reject_reason"]          # 拒绝理由要说清时序，不只是"换个通道"
 
 
 # ---------------------------------------------------------------------------
@@ -149,3 +149,41 @@ def test_pending_sell_reserves_available_qty(broker: Broker) -> None:
                        today=D2, submitted_at=f"{D2}T11:30:00", ref_price=PX)
     assert r2["ok"] is False
     assert "已被未成交卖单占用" in r2["reject_reason"]
+
+# ---------------------------------------------------------------------------
+# 6. 同日跨通道换仓：午盘卖（13:05 成交）→ 尾盘买（15:12 成交）可行
+# ---------------------------------------------------------------------------
+def test_noon_sell_then_tail_buy_works(broker: Broker) -> None:
+    """卖单先于买单成交即可换仓，不必同一通道。
+
+    执行顺序 pm_open 13:05 < close 15:12 < open 18:30，所以午盘卖→尾盘买
+    是合法的同日跨通道换仓：13:05 回款已到账，14:49 提交买单时用的是真钱。
+    """
+    holds = ["600519", "600036", "601318", "600030"]
+    _seed_positions(broker, holds)
+
+    # 11:33 午盘卖两只 → 13:05 成交
+    sales = []
+    for code in holds[:2]:
+        r = broker.submit("alpha", OrderRequest(code, "sell", 3700, D2, order_type="pm_open"),
+                          today=D2, submitted_at=f"{D2}T11:33:00", ref_price=PX)
+        assert r["ok"] is True, r
+        sales.append(r["order_id"])
+    out = broker.execute("alpha", D2, _bar(PX), _prev(PX), get_pm_price=lambda c, d: PX,
+                         get_meta=_meta, only="pm_open")
+    assert {r["order_id"]: r["status"] for r in out["results"]}[sales[0]] == "filled"
+    cash_after_sale = broker.cash("alpha")
+    assert cash_after_sale > 700_000          # 两只卖了约 29.6 万，回款已到账
+
+    # 14:49 尾盘买三只 → 提交期用的是真钱，不该被"回款未到账"拒
+    buys = []
+    for code in ["601888", "600276", "600309"]:
+        r = broker.submit("alpha", OrderRequest(code, "buy", 3700, D2, order_type="close"),
+                          today=D2, submitted_at=f"{D2}T14:49:00", ref_price=PX)
+        assert r["ok"] is True, (code, r)
+        buys.append(r["order_id"])
+    out = broker.execute("alpha", D2, _bar(PX), _prev(PX), get_meta=_meta,
+                         get_close_price=lambda c, d: PX, only="close")
+    by_id = {r["order_id"]: r for r in out["results"]}
+    for oid in buys:
+        assert by_id[oid]["status"] == "filled", by_id[oid]

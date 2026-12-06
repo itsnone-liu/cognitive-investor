@@ -238,9 +238,13 @@ class Broker:
             # 「真的没钱」与「钱在还没成交的卖单里」——后者是本项目换仓的死因，
             # 必须在决策窗口内说清楚，而不是拖到 18:30 静默拒绝。
             #
-            # 同一通道（同 order_type、同 trade_date）的卖单先于买单执行（execute()
-            # 内部按 side 排序），所以该通道卖单的预计回款可以给本通道买单用；
-            # 跨通道不行：open 单 18:30 才成交，午盘/尾盘买单更早执行。
+            # 换仓的可行条件是**卖单先于买单成交**，通道只是手段：
+            #   执行时点顺序：pm_open 13:05 < close 15:12 < open 18:30
+            #   ✅ 同通道（close 卖+close 买，15:12，卖先执行）
+            #   ✅ 午盘卖（13:05 成交）→ 尾盘买（15:12 成交）——同日跨通道可行
+            #   ✅ 尾盘卖 / 盘前卖 → 次日买
+            #   ❌ 盘前卖（18:30 才成交）→ 同日午盘或尾盘买
+            # 所以这里只在"回款所属通道比本单更晚成交"时拒绝。
             reserved_cash, incoming_same, incoming_other = self._commitment(
                 account_id, order_type=order.order_type, trade_date=order.trade_date)
             free = self.cash(account_id) - reserved_cash
@@ -252,9 +256,11 @@ class Broker:
                 if est <= free + incoming_same + incoming_other:
                     reasons.append(
                         f"回款未到账：可用 {free:.0f} + 本通道待成交卖单 {incoming_same:.0f} + "
-                        f"其他通道卖单 {incoming_other:.0f} ≥ 需 {est:.0f}，但其他通道的卖单更晚"
-                        f"成交 → 届时必然因资金/仓位未释放被拒。换仓请在同一通道做"
-                        f"（尾盘 close 单：卖单先行，两条腿同价同时段）")
+                        f"其他通道卖单 {incoming_other:.0f} ≥ 需 {est:.0f}，但那些卖单比本单"
+                        f"更晚成交（执行顺序 pm_open 13:05 < close 15:12 < open 18:30）→ 届时"
+                        f"必然因资金/仓位未释放被拒。可行替代：①同通道（尾盘 close 卖+买，卖单"
+                        f"先行）②午盘卖（13:05）→ 尾盘买（15:12）③盘前卖的款项要到收盘后才到账，"
+                        f"只能次日用")
                 else:
                     reasons.append(
                         f"可用现金不足（已扣除未成交买单占用 {reserved_cash:.0f}）："
