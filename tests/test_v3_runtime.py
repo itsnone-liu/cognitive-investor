@@ -217,3 +217,22 @@ def test_repeated_identical_call_is_not_reexecuted(env) -> None:
     assert len(calls) == 1                       # 只真正执行一次
     assert res.tool_calls[1].get("repeat") is True
     assert res.ok and res.outcome == "concluded"
+
+
+def test_min_evidence_required_before_conclusion(env) -> None:
+    """少于最小工具调用次数时先被退回一次，不直接接受结论。"""
+    cog, goals = env
+    seq = [json.dumps({"conclusion": "无事可做"}),
+           json.dumps({"tool": "peek", "args": {"x": 1}}),
+           json.dumps({"tool": "peek", "args": {"x": 2}}),
+           json.dumps({"conclusion": "12/04 承接不足，维持空仓"})]
+
+    def llm(prompt: str):
+        return seq.pop(0), {"total_tokens": 5}
+
+    rt = Runtime(cognition=cog, goals=goals, llm=llm, max_steps=6, min_tool_calls=2,
+                 tools=[ToolSpec("peek", "看一眼", {"x": "int"}, lambda **k: {"ok": 1})])
+    tid = goals.add_task(objective="x")
+    res = rt.run_task(tid)
+    assert res.ok and res.outcome == "concluded"
+    assert len([c for c in res.tool_calls if c.get("tool") == "peek"]) == 2

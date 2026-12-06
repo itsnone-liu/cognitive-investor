@@ -165,7 +165,7 @@ def main(argv: list[str] | None = None) -> int:
 
     rt = Runtime(cognition=cog, goals=goals, llm=llm_call,
                  tools=build_tools(gw_client, cog, goals), project="cognitive-investor",
-                 max_steps=args.max_steps)
+                 max_steps=args.max_steps, min_tool_calls=2)
 
     print("=== 第 1 步：目标 ===")
     plan = rt.plan_goals(situation=situation, max_new=args.max_goals, fixed_state=fixed_state)

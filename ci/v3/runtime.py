@@ -74,7 +74,7 @@ class Runtime:
     def __init__(self, *, cognition: CognitionStore, goals: GoalStore, llm: LLM,
                  tools: list[ToolSpec], project: str = "cognitive-investor",
                  recall_budget: int = 4000, goal_budget: int = 1500,
-                 max_steps: int = MAX_STEPS) -> None:
+                 max_steps: int = MAX_STEPS, min_tool_calls: int = 0) -> None:
         self.cog = cognition
         self.goals = goals
         goals.ref_validator = lambda rid: cognition.node(rid) is not None
@@ -85,6 +85,10 @@ class Runtime:
                                          recall_budget=recall_budget,
                                          goal_budget=goal_budget)
         self.max_steps = max_steps
+        # 最小证据要求：没真正查过东西就说"没有值得推进的"，先提醒一次再允许收敛。
+        # 实测：不设这条，模型第一步就丢一句"无事可做"交差。默认 0（库语义），
+        # 研究型入口（shadow/initiative）设 2。
+        self.min_tool_calls = min_tool_calls
         # 结构性保证：下单类工具即使被误注册也不会执行
         self._forbidden = ("order_submit", "submit_order", "trade", "buy", "sell")
 
@@ -176,6 +180,14 @@ class Runtime:
                 transcript.append(f"# 第{step}步\n（输出无法解析为 JSON，重试）")
                 continue
             if "conclusion" in data:
+                real_calls = [c for c in res.tool_calls if not c.get("repeat")
+                              and not c.get("blocked")]
+                if len(real_calls) < self.min_tool_calls and not last:
+                    transcript.append(
+                        f"# 第{step}步\n**证据不足**：你只调用了 {len(real_calls)} 次工具，"
+                        f"要求至少 {self.min_tool_calls} 次（数据 + 记忆各一次最好）。"
+                        f"先取证据再下结论；若确实无需证据，明确说明理由。")
+                    continue
                 res.conclusion = str(data.get("conclusion") or "")
                 tool_errors = [c for c in res.tool_calls if c.get("error")]
                 # "没有值得推进的"是合法结论，但它不是一次研究产出——分开记，

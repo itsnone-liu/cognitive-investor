@@ -1,0 +1,171 @@
+#!/usr/bin/env python3
+"""主动性循环：一次完整的"自己决定做什么 → 做 → 报给用户"。
+
+不是定时器驱动的研究清单，而是一个**判断循环**：
+   读根目标与预算 → 看当前情境 → 提出/修订/退役目标 → 选一个值得做的任务
+   → 真去研究（受限工具）→ 结论回收进 A → 给用户发一条（或明确说明今天没什么可报）
+
+用法：
+    python3 scripts/v3_initiative.py --dry-run          # 只组装不调模型
+    python3 scripts/v3_initiative.py                    # 跑一轮，不发送
+    python3 scripts/v3_initiative.py --send              # 跑一轮并投递到飞书群
+    python3 scripts/v3_initiative.py --send --max-steps 8 --max-goals 2
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import sys
+from datetime import date
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT))
+
+from ci.config import ModelTarget                            # noqa: E402
+from ci.llm import client as llm_client                      # noqa: E402
+from ci.tools.gateway_client import GatewayClient            # noqa: E402
+from ci.v3.budget import BudgetExceeded, BudgetGateway       # noqa: E402
+from ci.v3.cognition import CognitionStore                   # noqa: E402
+from ci.v3.goals import GoalStore                            # noqa: E402
+from ci.v3.notify import feishu_sender, send_pending         # noqa: E402
+from ci.v3.outbox import Outbox                              # noqa: E402
+from ci.v3.runtime import Runtime                            # noqa: E402
+
+sys.path.insert(0, str(ROOT / "scripts"))
+from v3_shadow_run import _env, build_tools, yaml_load        # noqa: E402
+
+WS = Path.home() / ".dsh-v3"
+BASE_URL = "https://token-plan.cn-beijing.maas.aliyuncs.com/compatible-mode/v1"
+
+
+def main(argv: list[str] | None = None) -> int:
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--dry-run", action="store_true")
+    ap.add_argument("--send", action="store_true")
+    ap.add_argument("--model", default="deepseek-v4-pro")
+    ap.add_argument("--max-goals", type=int, default=2)
+    ap.add_argument("--max-steps", type=int, default=8)
+    args = ap.parse_args(argv)
+
+    cfg = yaml_load(WS / "config" / "v3.yaml")
+    root_goal = cfg.get("root_goal") or {"id": "improve_long_term_net_return",
+                                         "metric": "net_NAV_CAGR", "account": "alpha"}
+    chat_id = ((cfg.get("feishu") or {}).get("chat_id")) or ""
+    cog = CognitionStore(WS / "data" / "cognition.db")
+    goals = GoalStore(WS / "data" / "goals.db", root_goal=root_goal)
+    mailbox = Outbox(WS / "data" / "mailbox.db")
+
+    token = _env("CI_GATEWAY_TOKEN", "/etc/cognitive-investor/agent.env")
+    gw = GatewayClient("http://100.94.254.42:8770", token, timeout_s=30)
+    fresh = gw._get("/market/freshness")
+    cutoff = fresh.get("index_last_date")
+    fixed_state = (f"## 数据截止\n行情截止 {cutoff}；server time {fresh.get('checked_at','')}。\n"
+                   f"## 账户\n影子模式，不持有仓位，没有下单权限（这是实验设定，不是故障）。\n"
+                   f"## 预算\ntoday {date.today().isoformat()}，池 default。")
+    situation = f"行情数据截至 {cutoff}。你在决定今天该研究什么。"
+
+    status = {"cutoff": cutoff, "active_goals": len(goals.goals(status="active")),
+              "episodes": cog.episode_count()}
+    if args.dry_run:
+        print(json.dumps(status, ensure_ascii=False))
+        return 0
+
+    today = date.today().isoformat()
+    gwb = BudgetGateway(WS / "data" / "budget.db")
+    created = gwb.ensure_day(today, ((cfg.get("budget") or {}).get("pools")
+                                     or {"default": 50_000_000}))
+    if created:
+        print("今日建池:", created)
+    key = _env("TOKENPLAN_API_KEY", "/root/.hermes/.env")
+    if not key:
+        print("缺少 TOKENPLAN_API_KEY", file=sys.stderr)
+        return 1
+    target = ModelTarget(name="tp-pro", provider="openai", base_url=BASE_URL,
+                         model=args.model, api_key_env="TOKENPLAN_API_KEY", api_key=key,
+                         max_tokens=900, temperature=0.3,
+                         extra_body={"enable_thinking": False})
+    spent = {"tokens": 0}
+
+    def llm_call(prompt: str) -> tuple[str, dict]:
+        try:
+            res = gwb.reserve(today, max(200, len(prompt) // 2), 900, pool="default",
+                              meta={"task": "initiative"})
+        except BudgetExceeded as exc:
+            raise RuntimeError(f"额度不足：{exc}") from exc
+        try:
+            comp = llm_client.call(target, [{"role": "user", "content": prompt}])
+        except Exception:
+            gwb.settle(res, input_tokens=None, output_tokens=None, cost_basis="error")
+            raise
+        u = comp.usage or {}
+        gwb.settle(res, input_tokens=u.get("prompt_tokens"),
+                   output_tokens=u.get("completion_tokens"), model=args.model)
+        n = int(u.get("prompt_tokens") or 0) + int(u.get("completion_tokens") or 0)
+        spent["tokens"] += n
+        return comp.text, {"total_tokens": n}
+
+    rt = Runtime(cognition=cog, goals=goals, llm=llm_call,
+                 tools=build_tools(gw, cog, goals), project="cognitive-investor",
+                 max_steps=args.max_steps, min_tool_calls=2)
+
+    # 1) 目标：提出/修订/退役
+    plan = rt.plan_goals(situation=situation, max_new=args.max_goals, fixed_state=fixed_state)
+    print("目标:", json.dumps({k: plan[k] for k in ("created", "retired", "rejected",
+                                                  "nothing_to_do")}, ensure_ascii=False))
+
+    active = goals.goals(status="active")
+    if not active:
+        msg = "今天没有值得推进的目标：" + (plan.get("why") or "（无理由）")
+        print(msg)
+        if args.send and chat_id:
+            mailbox.enqueue(kind="report", body=msg, dedup_key=f"idle-{today}",
+                            why_now="主动性循环：本轮无目标可推进", urgency="normal")
+            print("投递:", send_pending(mailbox, chat_id=chat_id,
+                                        api=_sender()).as_dict())
+        return 0
+
+    goal = active[0]
+    # 2) 任务 + 研究
+    tid = goals.add_task(objective=f"研究：{goal['title']}——{goal['desired_state'][:80]}",
+                         goal_id=goal["id"], constraints="只读数据、无下单权限、免费资源",
+                         budget_tokens=500_000, expected_artifact="带边界与反例的结论")
+    res = rt.run_task(tid, situation=situation, fixed_state=fixed_state)
+    print("研究:", json.dumps(res.as_dict(), ensure_ascii=False)[:900])
+
+    # 3) 回流 + 汇报
+    if res.ok:
+        body = (f"目标：{goal['title']}\n结论：{res.conclusion[:600]}\n"
+                f"（工具 {len(res.tool_calls)} 次，token {res.tokens}）")
+        kind, why = "research", "主动性循环产出新结论"
+    elif res.outcome == "nothing":
+        body = f"目标：{goal['title']}\n本轮判断：今天没有值得推进的（{res.conclusion[:120]}）"
+        kind, why = "report", "主动性循环：主动选择不做"
+    else:
+        body = (f"目标：{goal['title']}\n本轮未完成（{res.outcome}）：{res.error or res.conclusion[:200]}")
+        kind, why = "anomaly", "研究未完成，可能需要用户介入"
+    mailbox.enqueue(kind=kind, body=body, dedup_key=f"init-{today}-{goal['id']}",
+                    why_now=why, task_id=tid, goal_id=goal["id"],
+                    urgency="urgent" if kind == "anomaly" else "normal")
+    if args.send and chat_id:
+        print("投递:", send_pending(mailbox, chat_id=chat_id, api=_sender()).as_dict())
+    else:
+        print("已入 outbox（未发送，加 --send 才投递）")
+
+    print("本轮 token:", spent["tokens"], "| A:", cog.stats(),
+          "| B active:", len(goals.goals(status="active")))
+    return 0 if res.ok else 1
+
+
+def _sender():
+    app_id = b"cli_aa0f9fa058395cc7".decode()
+    secret = ""
+    for line in Path("/root/dsh-ws/start-feishu-bridge.sh").read_text(
+            encoding="utf-8", errors="ignore").splitlines():
+        if line.startswith("export FEISHU_APP_SECRET="):
+            secret = line.split("=", 1)[1].strip().strip('"').strip("'")
+    return feishu_sender(app_id, secret)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

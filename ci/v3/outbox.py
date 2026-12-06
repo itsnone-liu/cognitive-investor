@@ -95,7 +95,8 @@ class Outbox:
     # ---------------- 投递 ----------------
     def pending(self, limit: int = 10) -> list[dict]:
         return [dict(r) for r in self._conn.execute(
-            "SELECT * FROM outbox WHERE status='pending' ORDER BY"
+            # retry 也要能被投递器捞起来，否则"失败重试"永远不会发生（实测发现）
+            "SELECT * FROM outbox WHERE status IN ('pending','retry') ORDER BY"
             " CASE urgency WHEN 'urgent' THEN 0 ELSE 1 END, created_at LIMIT ?", (limit,))]
 
     def mark_sent(self, oid: str, message_id: str, now: datetime | None = None) -> None:
