@@ -106,3 +106,21 @@ def test_audit_written(tmp_path: Path, monkeypatch) -> None:
     usage = r.audit.daily_usage()
     assert usage["calls"] == 1 and usage["ok"] == 1
     assert usage["prompt_tokens"] == 10
+
+def test_daily_usage_uses_local_day(tmp_path: Path) -> None:
+    """回归：审计按本地日写入，读取也必须按本地日。
+
+    2026-12-07 实测：00:11（本地）写的记录落在 llm-2026-12-07.jsonl，
+    而 daily_usage() 用 UTC 日期取 → 当天用量恒 0，V3 预算归属会整段丢失。
+    """
+    from datetime import datetime
+
+    from ci.llm.router import AuditLog, CallRecord
+
+    audit = AuditLog(tmp_path / "audit")
+    today_local = datetime.now().strftime("%Y-%m-%d")
+    audit.write(CallRecord(ts=f"{today_local}T00:11:59+08:00", task_id="t", step="chat",
+                           target="p", model="m1", attempt=1, tier=0, ok=True,
+                           latency_s=0.01, prompt_tokens=10, completion_tokens=5))
+    usage = audit.daily_usage()
+    assert usage["calls"] == 1 and usage["ok"] == 1 and usage["prompt_tokens"] == 10

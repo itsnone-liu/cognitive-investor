@@ -59,7 +59,10 @@ class AuditLog:
             fh.write(json.dumps(rec.__dict__, ensure_ascii=False) + "\n")
 
     def daily_usage(self, day: str | None = None) -> dict:
-        day = day or datetime.now(timezone.utc).strftime("%Y-%m-%d")
+        # 2026-12-07 修：文件是按 CallRecord.ts（本地 +08:00）的日期写的，
+        # 这里原先用 UTC 日期取 → 每天 00:00–08:00（本地）窗口读不到当天文件，
+        # 用量恒为 0。预算归属按 Asia/Shanghai 自然日（02-runtime-contract §4）。
+        day = day or datetime.now().strftime("%Y-%m-%d")
         path = self.root / f"llm-{day}.jsonl"
         out = {"calls": 0, "ok": 0, "failed": 0, "prompt_tokens": 0,
                "completion_tokens": 0, "fallbacks": 0, "by_target": {}}

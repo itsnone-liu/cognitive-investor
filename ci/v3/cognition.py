@@ -1,0 +1,458 @@
+"""系统 A（记忆/认知）的存储层：**存储无上限，召回有预算**。
+
+设计判据（用户 2026-12-06 定）：
+- 记忆是动态的，**不设物理存储上限**。限制只应出现在"每次调用注入多少"这一侧：
+  存储可以无限长，工作集必须有界。
+- 所以本模块把两件事彻底分开：
+  · 长期库（episodes / nodes / edges / evidence）—— 只增不删，无字符预算，靠归类
+    （project/kind/scope）、归纳（节点从多条 episode 提炼）、抽象（node 带边界与反例）
+    维持秩序；
+  · 召回（recall + working set）—— 有 token 预算，按相关性/证据质量/时间有效性取舍，
+    允许返回空。
+
+为什么不用 dsh-evolve 的记忆库做 A：那是"常驻提示词快照"语义（按 kind/scope/importance
+挑选后每轮注入），没有情境检索、没有结构关联、没有"被召回 vs 被采用 vs 有改善"的三段
+追踪。A 需要的是**按情境召回 + 结构遍历 + 可审计的使用效果**，因此独立建库
+（<root>/cognition.db），dsh-evolve 那边保持原样（它服务于我的会话，不服务于 Alpha）。
+
+三条召回路径（方案 §8.3）：
+  1. 情境相似：FTS5(BM25) + 二元组 Jaccard 融合，按当前情境取；
+  2. 未结/失败：未解决 problems、被推翻的假设、未兑现预测——不问相似也要提醒；
+  3. 结构邻居：命中节点的上下层/反例/替代关系（一跳到两跳），解决"措辞不同召不回"。
+
+召回留痕（§8.3.7）：候选 → 实际注入 → 被决策引用 → 验证结果，四段分开记，
+禁止用"注入次数"当成功率。
+"""
+from __future__ import annotations
+
+import json
+import re
+import sqlite3
+import uuid
+from dataclasses import dataclass, field
+from datetime import datetime
+from pathlib import Path
+from typing import Any, Iterable
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS episodes(
+  id TEXT PRIMARY KEY, source TEXT NOT NULL, source_ref TEXT,
+  at TEXT NOT NULL, project TEXT, kind TEXT NOT NULL,
+  summary TEXT NOT NULL, payload TEXT, tags TEXT,
+  created_at TEXT NOT NULL);
+CREATE INDEX IF NOT EXISTS idx_ep_at ON episodes(at);
+CREATE INDEX IF NOT EXISTS idx_ep_project ON episodes(project, kind);
+
+CREATE TABLE IF NOT EXISTS nodes(
+  id TEXT PRIMARY KEY, kind TEXT NOT NULL, title TEXT NOT NULL, claim TEXT NOT NULL,
+  boundary TEXT, counterexamples TEXT, action_implication TEXT,
+  status TEXT NOT NULL DEFAULT 'active', confidence REAL DEFAULT 0.5,
+  revision INTEGER NOT NULL DEFAULT 1, parent_id TEXT,
+  derived_from TEXT, created_at TEXT NOT NULL, updated_at TEXT NOT NULL);
+CREATE INDEX IF NOT EXISTS idx_nodes_status ON nodes(status, kind);
+
+CREATE TABLE IF NOT EXISTS edges(
+  src TEXT NOT NULL, dst TEXT NOT NULL, relation TEXT NOT NULL, note TEXT,
+  created_at TEXT NOT NULL, PRIMARY KEY(src, dst, relation));
+
+CREATE TABLE IF NOT EXISTS evidence(
+  id TEXT PRIMARY KEY, node_id TEXT, episode_id TEXT, quote TEXT,
+  as_of TEXT, created_at TEXT NOT NULL);
+
+CREATE TABLE IF NOT EXISTS problems(
+  id TEXT PRIMARY KEY, question TEXT NOT NULL, contradiction TEXT,
+  state TEXT NOT NULL DEFAULT 'open', related_nodes TEXT,
+  created_at TEXT NOT NULL, updated_at TEXT NOT NULL);
+
+CREATE TABLE IF NOT EXISTS recall_log(
+  id TEXT PRIMARY KEY, at TEXT NOT NULL, query TEXT,
+  candidates TEXT, injected TEXT, used_by TEXT, outcome TEXT,
+  budget_tokens INTEGER, used_tokens INTEGER);
+
+CREATE VIRTUAL TABLE IF NOT EXISTS node_fts USING fts5(
+  title, claim, boundary, counterexamples, content='nodes', content_rowid='rowid');
+CREATE VIRTUAL TABLE IF NOT EXISTS episode_fts USING fts5(
+  summary, content='episodes', content_rowid='rowid');
+"""
+
+RELATIONS = ("abstracts", "supports", "refutes", "depends", "analogous", "revises")
+
+_WORD = re.compile(r"[A-Za-z0-9_]+|[\u4e00-\u9fff]")
+
+
+def _now() -> str:
+    return datetime.now().isoformat(timespec="seconds")
+
+
+def bigrams(text: str) -> set[str]:
+    """中文按字二元组，英文/数字按词——与 dsh-learning 的召回口径保持一致。"""
+    toks = _WORD.findall((text or "").lower())
+    out = set(toks)
+    for a, b in zip(toks, toks[1:]):
+        out.add(a + b)
+    return out
+
+
+def jaccard(a: set[str], b: set[str]) -> float:
+    if not a or not b:
+        return 0.0
+    return len(a & b) / len(a | b)
+
+
+def estimate_tokens(text: str) -> int:
+    """粗估：中文约 1.6 字符/token，英文约 4 字符/token，取折中 2 字符/token。"""
+    return max(1, int(len(text or "") / 2))
+
+
+@dataclass
+class Hit:
+    kind: str                 # node | episode
+    id: str
+    score: float
+    text: str
+    payload: dict = field(default_factory=dict)
+
+
+class CognitionStore:
+    """A 的长期库。无字符上限；所有写入只增不改（修订产生新 revision 行）。"""
+
+    def __init__(self, db_path: str | Path) -> None:
+        self.db_path = Path(db_path)
+        self.db_path.parent.mkdir(parents=True, exist_ok=True)
+        self._conn = sqlite3.connect(self.db_path, timeout=15)
+        self._conn.row_factory = sqlite3.Row
+        self._conn.executescript(SCHEMA)
+        self._conn.commit()
+
+    # ---------------- episodes ----------------
+    def add_episode(self, *, source: str, kind: str, summary: str, at: str = "",
+                    source_ref: str = "", project: str = "",
+                    payload: dict | None = None, tags: Iterable[str] = ()) -> str:
+        eid = f"ep_{uuid.uuid4().hex[:12]}"
+        with self._conn:
+            self._conn.execute(
+                "INSERT INTO episodes(id,source,source_ref,at,project,kind,summary,payload,tags,"
+                "created_at) VALUES(?,?,?,?,?,?,?,?,?,?)",
+                (eid, source, source_ref, at or _now(), project, kind, summary,
+                 json.dumps(payload or {}, ensure_ascii=False),
+                 json.dumps(list(tags), ensure_ascii=False), _now()))
+            self._conn.execute(
+                "INSERT INTO episode_fts(rowid,summary)"
+                " SELECT rowid, summary FROM episodes WHERE id=?", (eid,))
+        return eid
+
+    def episodes(self, *, project: str | None = None, kind: str | None = None,
+                 limit: int = 50) -> list[dict]:
+        sql = "SELECT * FROM episodes WHERE 1=1"
+        args: list[Any] = []
+        if project:
+            sql += " AND (project=? OR project='')"
+            args.append(project)
+        if kind:
+            sql += " AND kind=?"
+            args.append(kind)
+        sql += " ORDER BY at DESC LIMIT ?"
+        args.append(limit)
+        return [dict(r) for r in self._conn.execute(sql, args)]
+
+    def episode_count(self) -> int:
+        return int(self._conn.execute("SELECT count(*) FROM episodes").fetchone()[0])
+
+    # ---------------- nodes ----------------
+    def add_node(self, *, kind: str, title: str, claim: str, boundary: str = "",
+                 counterexamples: str = "", action_implication: str = "",
+                 parent_id: str = "", derived_from: str = "", confidence: float = 0.5,
+                 status: str = "active") -> str:
+        nid = f"nd_{uuid.uuid4().hex[:12]}"
+        now = _now()
+        with self._conn:
+            self._conn.execute(
+                "INSERT INTO nodes(id,kind,title,claim,boundary,counterexamples,"
+                "action_implication,status,confidence,revision,parent_id,derived_from,"
+                "created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,1,?,?,?,?)",
+                (nid, kind, title, claim, boundary, counterexamples, action_implication,
+                 status, confidence, parent_id, derived_from, now, now))
+            self._conn.execute(
+                "INSERT INTO node_fts(rowid,title,claim,boundary,counterexamples)"
+                " SELECT rowid,title,claim,boundary,counterexamples FROM nodes WHERE id=?", (nid,))
+        return nid
+
+    def revise_node(self, node_id: str, *, claim: str | None = None,
+                    boundary: str | None = None, counterexamples: str | None = None,
+                    action_implication: str | None = None,
+                    confidence: float | None = None, reason: str = "") -> str:
+        """修订 = 旧行置 superseded + 新行 revision+1，旧版本不丢。"""
+        old = self._conn.execute("SELECT * FROM nodes WHERE id=?", (node_id,)).fetchone()
+        if not old:
+            raise ValueError(f"未知节点: {node_id}")
+        nid = f"nd_{uuid.uuid4().hex[:12]}"
+        now = _now()
+        with self._conn:
+            self._conn.execute("UPDATE nodes SET status='superseded', updated_at=? WHERE id=?",
+                               (now, node_id))
+            self._conn.execute(
+                "INSERT INTO nodes(id,kind,title,claim,boundary,counterexamples,"
+                "action_implication,status,confidence,revision,parent_id,derived_from,"
+                "created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                (nid, old["kind"], old["title"],
+                 claim if claim is not None else old["claim"],
+                 boundary if boundary is not None else old["boundary"],
+                 counterexamples if counterexamples is not None else old["counterexamples"],
+                 action_implication if action_implication is not None
+                 else old["action_implication"],
+                 "active", confidence if confidence is not None else old["confidence"],
+                 int(old["revision"]) + 1, old["parent_id"], node_id, now, now))
+            self._conn.execute(
+                "INSERT INTO node_fts(rowid,title,claim,boundary,counterexamples)"
+                " SELECT rowid,title,claim,boundary,counterexamples FROM nodes WHERE id=?", (nid,))
+            if reason:
+                self._conn.execute(
+                    "INSERT INTO edges(src,dst,relation,note,created_at) VALUES(?,?,?,?,?)",
+                    (nid, node_id, "revises", reason, now))
+        return nid
+
+    def retire_node(self, node_id: str, *, reason: str) -> None:
+        with self._conn:
+            self._conn.execute("UPDATE nodes SET status='retired', updated_at=? WHERE id=?",
+                               (_now(), node_id))
+            self._conn.execute(
+                "INSERT INTO edges(src,dst,relation,note,created_at) VALUES(?,?,?,?,?)",
+                (node_id, node_id, "refutes", reason, _now()))
+
+    def add_edge(self, src: str, dst: str, relation: str, note: str = "") -> None:
+        if relation not in RELATIONS:
+            raise ValueError(f"未知关系 {relation}（允许：{RELATIONS}）")
+        with self._conn:
+            self._conn.execute(
+                "INSERT OR IGNORE INTO edges(src,dst,relation,note,created_at) VALUES(?,?,?,?,?)",
+                (src, dst, relation, note, _now()))
+
+    def node(self, node_id: str) -> dict | None:
+        r = self._conn.execute("SELECT * FROM nodes WHERE id=?", (node_id,)).fetchone()
+        return dict(r) if r else None
+
+    def nodes(self, *, status: str | None = "active", kind: str | None = None,
+              limit: int = 200) -> list[dict]:
+        sql, args = "SELECT * FROM nodes WHERE 1=1", []
+        if status:
+            sql += " AND status=?"
+            args.append(status)
+        if kind:
+            sql += " AND kind=?"
+            args.append(kind)
+        sql += " ORDER BY revision DESC, updated_at DESC LIMIT ?"
+        args.append(limit)
+        return [dict(r) for r in self._conn.execute(sql, args)]
+
+    def neighbors(self, node_id: str, *, depth: int = 1) -> list[dict]:
+        """结构邻居：出走边与入边都算，一跳默认、可两跳。"""
+        seen: set[str] = {node_id}
+        frontier = [node_id]
+        out: list[dict] = []
+        for _ in range(max(1, depth)):
+            nxt: list[str] = []
+            for nid in frontier:
+                for r in self._conn.execute(
+                        "SELECT src,dst,relation,note FROM edges WHERE src=? OR dst=?",
+                        (nid, nid)):
+                    other = r["dst"] if r["src"] == nid else r["src"]
+                    if other in seen:
+                        continue
+                    seen.add(other)
+                    row = self.node(other)
+                    if row:
+                        out.append({**row, "via": r["relation"], "from": nid})
+                        nxt.append(other)
+            frontier = nxt
+        return out
+
+    # ---------------- 证据 / 问题 ----------------
+    def add_evidence(self, *, quote: str, node_id: str = "", episode_id: str = "",
+                     as_of: str = "") -> str:
+        eid = f"ev_{uuid.uuid4().hex[:10]}"
+        with self._conn:
+            self._conn.execute(
+                "INSERT INTO evidence(id,node_id,episode_id,quote,as_of,created_at)"
+                " VALUES(?,?,?,?,?,?)", (eid, node_id, episode_id, quote, as_of, _now()))
+        return eid
+
+    def evidence_for(self, node_id: str) -> list[dict]:
+        return [dict(r) for r in self._conn.execute(
+            "SELECT e.*, ep.summary AS episode_summary, ep.at AS episode_at"
+            " FROM evidence e LEFT JOIN episodes ep ON ep.id=e.episode_id"
+            " WHERE e.node_id=? ORDER BY e.created_at DESC", (node_id,))]
+
+    def open_problem(self, *, question: str, contradiction: str = "",
+                     related_nodes: Iterable[str] = ()) -> str:
+        pid = f"pb_{uuid.uuid4().hex[:10]}"
+        with self._conn:
+            self._conn.execute(
+                "INSERT INTO problems(id,question,contradiction,state,related_nodes,"
+                "created_at,updated_at) VALUES(?,?,?,'open',?,?,?)",
+                (pid, question, contradiction,
+                 json.dumps(list(related_nodes), ensure_ascii=False), _now(), _now()))
+        return pid
+
+    def problems(self, *, state: str = "open", limit: int = 20) -> list[dict]:
+        return [dict(r) for r in self._conn.execute(
+            "SELECT * FROM problems WHERE state=? ORDER BY created_at DESC LIMIT ?",
+            (state, limit))]
+
+    # ---------------- 召回 ----------------
+    def search_nodes(self, query: str, *, limit: int = 10,
+                     status: str | None = "active") -> list[Hit]:
+        """候选生成 = 词面命中（LIKE/FTS），排序 = 二元组 Jaccard + 版本权重。
+
+        不用 FTS 做主路径：FTS5 的 unicode61 把整段中文当一个 token，逐字查询召不回；
+        LIKE+bigram 对中文更稳，FTS 只在英文/数字命中有用时作为补充。
+        """
+        q = (query or "").strip()
+        if not q:
+            return []
+        cands = self._candidates("nodes", ("title", "claim"), q, limit * 4)
+        qb = bigrams(q)
+        hits: list[Hit] = []
+        for r in cands:
+            if status and r["status"] != status:
+                continue
+            text = f"{r['title']}\n{r['claim']}"
+            score = 0.75 * jaccard(qb, bigrams(text)) + 0.25 * min(1.0, int(r["revision"]) / 3)
+            if score <= 0:
+                continue
+            hits.append(Hit("node", r["id"], round(score, 4), text, dict(r)))
+        hits.sort(key=lambda h: -h.score)
+        return hits[:limit]
+
+    def search_episodes(self, query: str, *, limit: int = 10,
+                        project: str | None = None) -> list[Hit]:
+        q = (query or "").strip()
+        if not q:
+            return []
+        cands = self._candidates("episodes", ("summary",), q, limit * 4)
+        qb = bigrams(q)
+        hits: list[Hit] = []
+        for r in cands:
+            if project and r["project"] not in ("", project):
+                continue
+            score = jaccard(qb, bigrams(r["summary"]))
+            if score <= 0:
+                continue
+            hits.append(Hit("episode", r["id"], round(score, 4), r["summary"], dict(r)))
+        hits.sort(key=lambda h: -h.score)
+        return hits[:limit]
+
+    def _candidates(self, table: str, cols: tuple[str, ...], query: str,
+                    limit: int) -> list[sqlite3.Row]:
+        """词面候选：按空白/标点切成 term，任一列 LIKE 命中即入候选。"""
+        terms = [t for t in re.split(r"[\s,，。；;：:、/\|()（）\[\]{}]+", query) if t]
+        if not terms:
+            terms = [query]
+        where = " OR ".join(f"{' OR '.join(f'{c} LIKE ?' for c in cols)}" for _ in terms)
+        args: list[Any] = []
+        for t in terms:
+            args.extend([f"%{t}%"] * len(cols))
+        sql = f"SELECT * FROM {table} WHERE {where} LIMIT ?"
+        try:
+            return self._conn.execute(sql, (*args, limit)).fetchall()
+        except sqlite3.OperationalError:
+            return []
+
+    def recall(self, query: str, *, budget_tokens: int = 4000, project: str = "",
+               include_open_problems: bool = True, depth: int = 1) -> dict:
+        """三条路径合并 + 结构扩展 + 预算裁剪。返回结构化结果并留痕。"""
+        budget = max(200, int(budget_tokens))
+        picked: list[dict] = []
+        used = 0
+        dropped = 0
+
+        def _take(item: dict, cost: int) -> bool:
+            nonlocal used, dropped
+            if used + cost > budget:
+                dropped += 1
+                return False
+            picked.append(item)
+            used += cost
+            return True
+
+        # 路径 1：情境相似（节点优先，其次经历）
+        node_hits = self.search_nodes(query, limit=8)
+        ep_hits = self.search_episodes(query, limit=6, project=project)
+
+        # 路径 3 的种子：相似度最高的节点，向下/向上扩一跳
+        neighbor_ids: set[str] = set()
+        for h in node_hits[:2]:
+            for nb in self.neighbors(h.id, depth=depth):
+                if nb["id"] in neighbor_ids:
+                    continue
+                neighbor_ids.add(nb["id"])
+                text = f"{nb['title']}\n{nb['claim']}"
+                node_hits.append(Hit("node", nb["id"], round(h.score * 0.7, 4), text, nb))
+        node_hits.sort(key=lambda h: -h.score)
+
+        for h in node_hits:
+            body = self._render_node(h.payload)
+            if _take({"kind": "node", "id": h.id, "text": body,
+                      "score": h.score, "title": h.payload.get("title", "")},
+                     estimate_tokens(body)):
+                continue
+
+        # 路径 2：未结问题与被推翻的东西——不问相似也要提醒（预算内优先于经历）
+        if include_open_problems and (node_hits or ep_hits):
+            for p in self.problems(limit=5):
+                body = f"[未解问题] {p['question']}" + (
+                    f"\n矛盾：{p['contradiction']}" if p["contradiction"] else "")
+                _take({"kind": "problem", "id": p["id"], "text": body, "score": 1.0}, estimate_tokens(body))
+
+        for h in ep_hits:
+            body = f"[经历 {h.payload.get('at','')[:10]}] {h.text}"
+            _take({"kind": "episode", "id": h.id, "text": body, "score": h.score},
+                  estimate_tokens(body))
+
+        log_id = f"rl_{uuid.uuid4().hex[:10]}"
+        with self._conn:
+            self._conn.execute(
+                "INSERT INTO recall_log(id,at,query,candidates,injected,used_by,outcome,"
+                "budget_tokens,used_tokens) VALUES(?,?,?,?,?,?,?,?,?)",
+                (log_id, _now(), query,
+                 json.dumps([{"kind": h.kind, "id": h.id, "score": h.score}
+                             for h in node_hits + ep_hits][:20], ensure_ascii=False),
+                 json.dumps([p["id"] for p in picked], ensure_ascii=False),
+                 "", "", budget, used))
+        return {"query": query, "items": picked, "used_tokens": used,
+                "budget_tokens": budget, "log_id": log_id,
+                "dropped": dropped, "truncated": dropped > 0}
+
+    def mark_used(self, log_id: str, *, used_by: str = "", outcome: str = "") -> None:
+        """记录"被决策引用"与"事后验证结果"——与"被注入"分开统计。"""
+        with self._conn:
+            self._conn.execute("UPDATE recall_log SET used_by=?, outcome=? WHERE id=?",
+                               (used_by, outcome, log_id))
+
+    @staticmethod
+    def _render_node(row: dict) -> str:
+        parts = [f"[{row.get('kind','?')}] {row.get('title','')}：{row.get('claim','')}"]
+        if row.get("boundary"):
+            parts.append(f"  适用条件：{row['boundary']}")
+        if row.get("counterexamples"):
+            parts.append(f"  反例：{row['counterexamples']}")
+        if row.get("action_implication"):
+            parts.append(f"  行动含义：{row['action_implication']}")
+        return "\n".join(parts)
+
+    def stats(self) -> dict:
+        q = lambda s: int(self._conn.execute(s).fetchone()[0])  # noqa: E731
+        return {"nodes_active": q("SELECT count(*) FROM nodes WHERE status='active'"),
+                "nodes_all": q("SELECT count(*) FROM nodes"),
+                "episodes": q("SELECT count(*) FROM episodes"),
+                "edges": q("SELECT count(*) FROM edges"),
+                "evidence": q("SELECT count(*) FROM evidence"),
+                "open_problems": q("SELECT count(*) FROM problems WHERE state='open'"),
+                "recalls": q("SELECT count(*) FROM recall_log")}
+
+
+def _fts_query(text: str) -> str:
+    """把自由文本变成安全的 FTS5 查询：按词/字拆开，OR 连接，避免语法错误。"""
+    toks = [t for t in _WORD.findall(text or "") if len(t) >= 1][:40]
+    if not toks:
+        return '""'
+    return " OR ".join(f'"{t}"' for t in toks)
