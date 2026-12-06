@@ -278,11 +278,26 @@ class ToolBox:
             raise ValueError(f"decision_id 不存在: {decision_id}")
         if not (row["falsifier"] or "").strip():
             raise ValueError("该决策缺少 falsifier，不允许据此下单")
+        code6 = str(code).zfill(6)
+        # 2026-12-06 (V3 P0-2)：买入单需要参考价，broker 用它做提交期资金占用校验。
+        # 取不到价就不下单——宁可拒绝，也不要让模型以为"钱还够"。
+        ref_price = None
+        if side == "buy":
+            try:
+                q = self.gw.quotes([code6]) or {}
+                bar = (q.get("quotes") or {}).get(code6) or {}
+                ref_price = float(bar.get("close") or 0) or None
+            except Exception:
+                ref_price = None
+            if ref_price is None:
+                return {"ok": False, "reason": "no_ref_price",
+                        "detail": f"{code6} 取不到最近收盘价，无法校验资金占用；"
+                                  f"请先用 market_quotes 确认行情可用再下单"}
         res = self.broker.submit(self.account_id,
-                                 OrderRequest(code=str(code).zfill(6), side=side, qty=int(qty),
+                                 OrderRequest(code=code6, side=side, qty=int(qty),
                                               trade_date=trade_date, decision_id=decision_id,
                                               reason=reason, order_type=order_type),
-                                 today=self.today)
+                                 today=self.today, ref_price=ref_price)
         return res
 
 

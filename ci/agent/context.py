@@ -60,6 +60,19 @@ def build_context(*, cognition: CognitionStore, broker: Broker, account_id: str,
         if pend:
             parts.append("- 待执行订单：" + "; ".join(
                 f"{o['code']} {o['side']}{o['qty']}@{o['trade_date']}" for o in pend))
+            # 2026-12-06 (V3 P0-2)：未成交买单已经占住现金，买单必须按"可用"而不是
+            # "现金"规划；未成交卖单的回款要到它自己的通道才到账。
+            try:
+                reserved, same, other = broker._commitment(account_id)
+                if reserved > 0 or same + other > 0:
+                    parts.append(
+                        f"- 可用现金 {st['cash'] - reserved:.0f}"
+                        f"（现金 {st['cash']:.0f} − 未成交买单占用 {reserved:.0f}）"
+                        + (f"；待成交卖单预计回款 本通道 {same:.0f} / 其他通道 {other:.0f}"
+                           f"（后者在更晚的通道才到账，不能用于更早通道的买单）"
+                           if same + other > 0 else ""))
+            except Exception:  # noqa: BLE001
+                pass
     except Exception as exc:  # noqa: BLE001
         parts.append(f"## 模拟账户\n（读取失败：{exc}）——不要臆测持仓")
 

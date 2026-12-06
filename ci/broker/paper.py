@@ -90,6 +90,9 @@ class Broker:
         self._conn.executescript(SCHEMA)
         self._conn.commit()
         self._ensure_column("fills", "bar_close", "REAL")
+        # 2026-12-06 (V3 P0-2)：订单名义金额占用。买入单必须在提交期就占住现金，
+        # 否则三个决策窗口共享同一笔未扣减的现金视图，模型会误判"钱还够"。
+        self._ensure_column("orders", "est_notional", "REAL")
 
     def _ensure_column(self, table: str, column: str, decl: str) -> None:
         """轻量迁移：老库补列，不改历史行。"""
@@ -127,6 +130,31 @@ class Broker:
             " WHERE account_id=? AND qty>0 ORDER BY code", (account_id,)).fetchall()
         return [dict(r) for r in rows]
 
+    # ---------------- 占用（V3 P0-2） ----------------
+    def _pending(self, account_id: str) -> list[sqlite3.Row]:
+        """该账户当前未成交的订单。"""
+        return self._conn.execute(
+            "SELECT id,code,side,qty,order_type,trade_date,est_notional FROM orders"
+            " WHERE account_id=? AND status='pending'", (account_id,)).fetchall()
+
+    def _commitment(self, account_id: str, *, order_type: str = "",
+                    trade_date: str = "") -> tuple[float, float, float]:
+        """返回 (已占用现金, 同通道待成交卖单回款, 其他通道待成交卖单回款)。
+
+        `est_notional` 是提交时用参考价折出来的名义金额；历史行可能为 NULL，
+        按 0 计（不虚增占用、也不虚增回款）。
+        """
+        reserved = same = other = 0.0
+        for o in self._pending(account_id):
+            est = float(o["est_notional"] or 0.0)
+            if o["side"] == "buy":
+                reserved += est
+            elif order_type and o["order_type"] == order_type and o["trade_date"] == trade_date:
+                same += est
+            else:
+                other += est
+        return reserved, same, other
+
     # ---------------- ordering ----------------
     OPEN_CUTOFF = "09:25"   # 集合竞价前。过此时间不得再对当日下单。
     # 2026-11-30: 午盘通道——11:25~12:55 提交的当日 pm_open 单，按 13:00 开盘价成交
@@ -139,8 +167,12 @@ class Broker:
     CLOSE_CUTOFF = "14:56"
 
     def submit(self, account_id: str, order: OrderRequest, *, today: str,
-               submitted_at: str | None = None) -> dict:
+               submitted_at: str | None = None, ref_price: float | None = None) -> dict:
         """校验并登记订单。
+
+        `ref_price`：该标的的最近收盘价（或调用方认为合理的参考价）。买入单用它折算
+        名义金额并做提交期资金占用校验；不提供就无法校验，按"缺少参考价"拒绝下单
+        （宁可拒绝，也不要制造决策期假账）。
 
         防穿越规则：
         - 不能对过去的交易日下单；
@@ -186,23 +218,59 @@ class Broker:
         if order.side == "sell":
             # T+1 在此处硬约束：只能卖「可卖数量」，当日买入的股份 available_qty=0，
             # 因此尾盘/午盘通道也无法把当天买到的票当天卖掉。
+            # 2026-12-06 (V3 P0-2)：未成交的卖单同样占用可卖数量，否则同一批股份会被
+            # 重复挂出，第二张要等到 18:30 才知道被拒。
             held = pos["qty"] if pos else 0
             available = pos["available_qty"] if pos else 0
-            if order.qty > available:
+            reserved_sell = sum(
+                int(o["qty"]) for o in self._pending(account_id)
+                if o["side"] == "sell" and o["code"] == order.code)
+            sellable = available - reserved_sell
+            if order.qty > sellable:
+                extra = f"（其中 {reserved_sell} 股已被未成交卖单占用）" if reserved_sell else ""
                 reasons.append(
-                    f"卖出 {order.qty} 超过可卖数量 {available}（持仓 {held}，"
+                    f"卖出 {order.qty} 超过可卖数量 {sellable}{extra}（持仓 {held}，"
                     f"T+1：当日买入部分当日不可卖）")
+
+        est = _estimate_notional(order, ref_price)
+        if order.side == "buy":
+            # 2026-12-06 (V3 P0-2)：买入单在提交期就必须占住现金，且要区分
+            # 「真的没钱」与「钱在还没成交的卖单里」——后者是本项目换仓的死因，
+            # 必须在决策窗口内说清楚，而不是拖到 18:30 静默拒绝。
+            #
+            # 同一通道（同 order_type、同 trade_date）的卖单先于买单执行（execute()
+            # 内部按 side 排序），所以该通道卖单的预计回款可以给本通道买单用；
+            # 跨通道不行：open 单 18:30 才成交，午盘/尾盘买单更早执行。
+            reserved_cash, incoming_same, incoming_other = self._commitment(
+                account_id, order_type=order.order_type, trade_date=order.trade_date)
+            free = self.cash(account_id) - reserved_cash
+            if est is None:
+                reasons.append(
+                    "缺少参考价（最近收盘价/限价），无法校验资金占用；拒绝下单以免形成"
+                    "决策期假账（上游需提供 ref_price）")
+            elif est > free + incoming_same:
+                if est <= free + incoming_same + incoming_other:
+                    reasons.append(
+                        f"回款未到账：可用 {free:.0f} + 本通道待成交卖单 {incoming_same:.0f} + "
+                        f"其他通道卖单 {incoming_other:.0f} ≥ 需 {est:.0f}，但其他通道的卖单更晚"
+                        f"成交 → 届时必然因资金/仓位未释放被拒。换仓请在同一通道做"
+                        f"（尾盘 close 单：卖单先行，两条腿同价同时段）")
+                else:
+                    reasons.append(
+                        f"可用现金不足（已扣除未成交买单占用 {reserved_cash:.0f}）："
+                        f"可用 {free:.0f} + 本通道卖单 {incoming_same:.0f} < 需 {est:.0f}")
 
         order_id = f"{account_id}:{order.trade_date}:{order.code}:{order.side}:{abs(hash(key)) % 10**10}"
         status = "pending" if not reasons else "rejected"
         with self._conn:
             self._conn.execute(
                 "INSERT INTO orders(id,account_id,submitted_on,trade_date,code,side,qty,order_type,"
-                "limit_price,status,reject_reason,decision_id,reason,idempotency_key,created_at)"
-                " VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                "limit_price,status,reject_reason,decision_id,reason,idempotency_key,created_at,"
+                "est_notional)"
+                " VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                 (order_id, account_id, today, order.trade_date, order.code, order.side, order.qty,
                  order.order_type, order.limit_price, status, "; ".join(reasons) or None,
-                 order.decision_id, order.reason, key, _now()))
+                 order.decision_id, order.reason, key, _now(), est))
         return {"ok": not reasons, "order_id": order_id, "status": status,
                 "reject_reason": "; ".join(reasons) or None}
 
@@ -538,3 +606,19 @@ def _days_between(a: str, b: str) -> int:
 def _now_same_day(today: str) -> str:
     """用 today 的日期 + 当前时钟，构造提交时间。"""
     return f"{today}T{datetime.now().strftime('%H:%M:%S')}"
+
+
+def _estimate_notional(order: OrderRequest, ref_price: float | None) -> float | None:
+    """订单的名义金额：限价优先，其次参考价。都没有则返回 None（→ 拒绝下单）。
+
+    用参考价而不是成交价，是为了"提交期就占住一块保守的额度"；真实成交后
+    以 fills 为准，占用随订单终态释放。
+    """
+    px = None
+    if order.limit_price and order.limit_price > 0:
+        px = float(order.limit_price)
+    elif ref_price and ref_price > 0:
+        px = float(ref_price)
+    if px is None:
+        return None
+    return round(px * int(order.qty), 2)

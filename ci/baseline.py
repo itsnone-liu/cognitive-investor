@@ -123,7 +123,7 @@ def run(app: App, trade_date: str, *, dry_run: bool = False) -> dict:
                     code=code, side="buy", qty=qty,
                     trade_date=_next_day(app, trade_date), decision_id=did,
                     reason="[基线] 固定规则入场"), today=trade_date,
-                    submitted_at=f"{trade_date}T18:00:00")
+                    submitted_at=f"{trade_date}T18:00:00", ref_price=px)
                 actions.append({"entry": code, "qty": qty, "price": px, **res})
             else:
                 actions.append({"entry": code, "qty": qty, "dry_run": True})
