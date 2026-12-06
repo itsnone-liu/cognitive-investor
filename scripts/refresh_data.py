@@ -68,11 +68,28 @@ if boards:
 
 
 def main() -> int:
-    days = int(sys.argv[1]) if len(sys.argv) > 1 else 40
-    rc1 = run_scheduler_once()
-    rc2 = run_em_flow(days)
+    """用法: refresh_data.py [history_days] [--em-only] [--scheduler-only]
+
+    2026-12-02 调整：
+    - 默认只回补最近 5 天东财板块资金流（45 天深回补要让 90 个板块 × 45 天全部走代理，
+      单次轻松超过 3600s，把整条 refresh 拖成 FAILED；而日常增量根本不需要 45 天）。
+      深回补单独跑 `refresh_data.py 45 --em-only`（weekend timer）。
+    - em_flow 超时/失败只记 WARN，不再让整个 refresh 变红：两融/ETF/指数才是 Agent 的主输入。
+    """
+    argv = sys.argv[1:]
+    em_only = "--em-only" in argv
+    sched_only = "--scheduler-only" in argv
+    nums = [a for a in argv if not a.startswith("--")]
+    days = int(nums[0]) if nums else 5
+
+    rc1 = 0 if em_only else run_scheduler_once()
+    rc2 = 0 if sched_only else run_em_flow(days)
     print(f"[refresh] done scheduler={rc1} em_flow={rc2}", flush=True)
-    return 0 if rc1 == 0 and rc2 == 0 else 1
+    if rc1 != 0:
+        return 1                      # 资金面主链路失败 → 红
+    if rc2 != 0:
+        print("[refresh] WARN: em_flow 失败/超时，仅影响板块资金流；主链路已成功", flush=True)
+    return 0
 
 
 if __name__ == "__main__":
