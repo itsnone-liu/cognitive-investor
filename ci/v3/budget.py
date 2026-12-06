@@ -91,6 +91,15 @@ class BudgetGateway:
                 " ON CONFLICT(day,pool) DO UPDATE SET limit_tokens=excluded.limit_tokens",
                 (day, pool, int(limit_tokens), _now()))
 
+    def ensure_day(self, day: str, limits: dict[str, int]) -> dict[str, int]:
+        """按策略给某日建池（已存在的不动）。跨日不自动继承额度——必须显式建。"""
+        created = {}
+        for pool, limit in limits.items():
+            if self.limit(day, pool) <= 0:
+                self.set_limit(day, int(limit), pool=pool)
+                created[pool] = int(limit)
+        return created
+
     def limit(self, day: str, pool: str = DEFAULT_POOL) -> int:
         row = self._conn.execute(
             "SELECT limit_tokens FROM pools WHERE day=? AND pool=?", (day, pool)).fetchone()
