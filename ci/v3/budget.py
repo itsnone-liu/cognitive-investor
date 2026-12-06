@@ -1,0 +1,225 @@
+"""V3 预算网关：所有模型调用的唯一出口 + 两阶段记账。
+
+为什么需要它（P0 实测）：
+- `ci/llm/router.py` 的 `daily_usage()` 只是**事后统计**，没有预留；
+- `ci/agent/runner.py` 的 token 按单 run 累加，续跑从零开始；
+- `dsh-learning`（A 线夜间学习）**完全没有 token 计量**——19 张表无 usage 列。
+
+于是"每日 token 上限"无法成为硬约束。本模块给出最小可用实现：
+
+1. **两阶段**：调用前按 `估计输入 + 最大输出` 原子预留；完成后按实际 usage 结算，
+   差额释放。未结算的请求继续占额度，所以并发/挂死都不会突破上限。
+2. **失败与重试计入**：每次调用（含 fallback、子 Agent）都是一条记录。
+3. **usage 缺失**：按预留额（保守上界）扣，并标记 `unknown`，不允许"没数据就不算"。
+4. **跨日归属**：以创建时的自然日归属，跨午夜未结调用不会漂到次日（固定规则）。
+5. **不可核验即停**：`remaining()` 触底后 `reserve()` 直接抛异常；调用方必须停止
+   自主调用（交易保底额度由调用方在 reserve 时用不同 pool 区分）。
+
+只用 stdlib（sqlite3），不引入依赖；单进程单写者假设下 SQLite 足够。
+"""
+from __future__ import annotations
+
+import json
+import sqlite3
+import threading
+import uuid
+from contextlib import contextmanager
+from dataclasses import dataclass
+from datetime import datetime
+from pathlib import Path
+from typing import Any, Callable
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS pools(
+  day TEXT NOT NULL, pool TEXT NOT NULL, limit_tokens INTEGER NOT NULL,
+  created_at TEXT NOT NULL, PRIMARY KEY(day, pool));
+
+CREATE TABLE IF NOT EXISTS reservations(
+  id TEXT PRIMARY KEY, day TEXT NOT NULL, pool TEXT NOT NULL,
+  reserved INTEGER NOT NULL, spent INTEGER NOT NULL DEFAULT 0,
+  status TEXT NOT NULL,              -- held | settled | unknown | void
+  meta_json TEXT, created_at TEXT NOT NULL, settled_at TEXT);
+
+CREATE TABLE IF NOT EXISTS calls(
+  id TEXT PRIMARY KEY, reservation_id TEXT NOT NULL, day TEXT NOT NULL, pool TEXT NOT NULL,
+  provider TEXT, model TEXT, request_id TEXT,
+  input_tokens INTEGER, output_tokens INTEGER,
+  reasoning_tokens INTEGER, cache_tokens INTEGER,
+  cost_basis TEXT, note TEXT, created_at TEXT NOT NULL);
+"""
+
+DEFAULT_POOL = "default"
+TRADE_POOL = "trade"
+
+
+class BudgetExceeded(RuntimeError):
+    """额度不足。调用方必须停止自主调用，不得降级为"少记一点"。"""
+
+
+@dataclass
+class Reservation:
+    id: str
+    day: str
+    pool: str
+    reserved: int
+
+
+def _now() -> str:
+    return datetime.now().isoformat(timespec="seconds")
+
+
+class BudgetGateway:
+    def __init__(self, db_path: str | Path) -> None:
+        self.db_path = Path(db_path)
+        self.db_path.parent.mkdir(parents=True, exist_ok=True)
+        # check_same_thread=False + 进程内 RLock：DSH 主子 Agent 可能在多个线程里
+        # 同时记账；跨进程互斥由 BEGIN IMMEDIATE 保证。
+        self._conn = sqlite3.connect(self.db_path, timeout=15, check_same_thread=False)
+        self._lock = threading.RLock()
+        self._conn.row_factory = sqlite3.Row
+        self._conn.executescript(SCHEMA)
+        self._conn.commit()
+
+    # ---------------- 额度池 ----------------
+    def set_limit(self, day: str, limit_tokens: int, pool: str = DEFAULT_POOL) -> None:
+        """设定某日某池上限。重复设定视为修正（只影响当日，不改历史记录）。"""
+        if limit_tokens <= 0:
+            raise ValueError("limit_tokens 必须 > 0")
+        with self._lock, self._conn:
+            self._conn.execute(
+                "INSERT INTO pools(day,pool,limit_tokens,created_at) VALUES(?,?,?,?)"
+                " ON CONFLICT(day,pool) DO UPDATE SET limit_tokens=excluded.limit_tokens",
+                (day, pool, int(limit_tokens), _now()))
+
+    def limit(self, day: str, pool: str = DEFAULT_POOL) -> int:
+        row = self._conn.execute(
+            "SELECT limit_tokens FROM pools WHERE day=? AND pool=?", (day, pool)).fetchone()
+        return int(row[0]) if row else 0
+
+    def used(self, day: str, pool: str = DEFAULT_POOL) -> tuple[int, int]:
+        """返回 (已结算实际, 仍被占用的预留)。"""
+        spent = self._conn.execute(
+            "SELECT coalesce(sum(spent),0) FROM reservations"
+            " WHERE day=? AND pool=? AND status IN ('settled','unknown')",
+            (day, pool)).fetchone()[0]
+        held = self._conn.execute(
+            "SELECT coalesce(sum(reserved),0) FROM reservations"
+            " WHERE day=? AND pool=? AND status='held'", (day, pool)).fetchone()[0]
+        return int(spent), int(held)
+
+    def remaining(self, day: str, pool: str = DEFAULT_POOL) -> int:
+        limit = self.limit(day, pool)
+        spent, held = self.used(day, pool)
+        return limit - spent - held
+
+    # ---------------- 两阶段 ----------------
+    def reserve(self, day: str, est_input: int, max_output: int, *,
+                pool: str = DEFAULT_POOL, meta: dict[str, Any] | None = None) -> Reservation:
+        """原子预留。额度不足抛 BudgetExceeded；不提供"先调用后补记"。"""
+        need = max(0, int(est_input)) + max(0, int(max_output))
+        if self.limit(day, pool) <= 0:
+            raise BudgetExceeded(f"{day}/{pool} 未设定额度，拒绝调用（无额度不得外呼）")
+        with self._lock, self._conn:          # 显式事务：读-改-写原子
+            self._conn.execute("BEGIN IMMEDIATE")
+            spent, held = self.used(day, pool)
+            if spent + held + need > self.limit(day, pool):
+                self._conn.execute("ROLLBACK")
+                raise BudgetExceeded(
+                    f"{day}/{pool} 额度不足：上限 {self.limit(day, pool)}，"
+                    f"已用 {spent}，占用 {held}，本次需 {need}")
+            rid = uuid.uuid4().hex
+            self._conn.execute(
+                "INSERT INTO reservations(id,day,pool,reserved,status,meta_json,created_at)"
+                " VALUES(?,?,?,?,?,?,?)",
+                (rid, day, pool, need, "held",
+                 json.dumps(meta or {}, ensure_ascii=False), _now()))
+        return Reservation(id=rid, day=day, pool=pool, reserved=need)
+
+    def settle(self, res: Reservation, *, input_tokens: int | None,
+               output_tokens: int | None, provider: str = "", model: str = "",
+               request_id: str = "", reasoning_tokens: int = 0, cache_tokens: int = 0,
+               cost_basis: str = "reported", note: str = "") -> dict:
+        """按实际 usage 结算并释放差额。
+
+        `input_tokens`/`output_tokens` 为 None（供应商没给/超时）时按**预留额**
+        全额计入，状态标 `unknown`——宁可高估，不许漏记。
+        """
+        unknown = input_tokens is None or output_tokens is None
+        actual = int(res.reserved if unknown else int(input_tokens) + int(output_tokens))
+        actual = max(0, actual)
+        status = "unknown" if unknown else "settled"
+        with self._lock, self._conn:
+            self._conn.execute("BEGIN IMMEDIATE")
+            row = self._conn.execute(
+                "SELECT status,reserved FROM reservations WHERE id=?", (res.id,)).fetchone()
+            if row is None:
+                self._conn.execute("ROLLBACK")
+                raise ValueError(f"未知预留: {res.id}")
+            if row["status"] != "held":
+                self._conn.execute("ROLLBACK")
+                raise ValueError(f"预留 {res.id} 已结算（{row['status']}），拒绝重复结算")
+            self._conn.execute(
+                "UPDATE reservations SET status=?, spent=?, settled_at=? WHERE id=?",
+                (status, actual, _now(), res.id))
+            self._conn.execute(
+                "INSERT INTO calls(id,reservation_id,day,pool,provider,model,request_id,"
+                "input_tokens,output_tokens,reasoning_tokens,cache_tokens,cost_basis,note,created_at)"
+                " VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                (uuid.uuid4().hex, res.id, res.day, res.pool, provider, model, request_id,
+                 input_tokens, output_tokens, reasoning_tokens, cache_tokens, cost_basis,
+                 note or ("usage 缺失，按预留额计入" if unknown else ""), _now()))
+        return {"reservation_id": res.id, "status": status, "charged": actual,
+                "released": res.reserved - actual if not unknown else 0}
+
+    def void(self, res: Reservation, note: str = "") -> None:
+        """取消预留（例如调用前就失败、根本没发出请求）。已发请求不得 void。"""
+        with self._lock, self._conn:
+            self._conn.execute(
+                "UPDATE reservations SET status='void', spent=0, settled_at=?, meta_json=?"
+                " WHERE id=? AND status='held'",
+                (_now(), json.dumps({"void_note": note}, ensure_ascii=False), res.id))
+
+    # ---------------- 便捷包装 ----------------
+    def call(self, day: str, fn: Callable[[], dict], *, est_input: int, max_output: int,
+             pool: str = DEFAULT_POOL, meta: dict[str, Any] | None = None) -> dict:
+        """预留 → 执行 → 结算。`fn` 需返回含 input_tokens/output_tokens 的 dict。
+
+        异常路径：`fn` 抛错时按预留额结算并标记 unknown（失败也要记，否则重试会漏账）。
+        """
+        res = self.reserve(day, est_input, max_output, pool=pool, meta=meta)
+        try:
+            out = fn()
+        except Exception:
+            self.settle(res, input_tokens=None, output_tokens=None, cost_basis="error")
+            raise
+        return self.settle(res, input_tokens=out.get("input_tokens"),
+                           output_tokens=out.get("output_tokens"),
+                           provider=out.get("provider", ""), model=out.get("model", ""),
+                           request_id=out.get("request_id", ""),
+                           reasoning_tokens=out.get("reasoning_tokens", 0) or 0,
+                           cache_tokens=out.get("cache_tokens", 0) or 0,
+                           cost_basis=out.get("cost_basis", "reported"))
+
+    def report(self, day: str) -> dict:
+        """按池与按模型汇总，供日报/审计。"""
+        by_pool = {}
+        for pool in {r[0] for r in self._conn.execute(
+                "SELECT DISTINCT pool FROM reservations WHERE day=?", (day,))}:
+            spent, held = self.used(day, pool)
+            by_pool[pool] = {"limit": self.limit(day, pool), "spent": spent, "held": held,
+                             "remaining": self.limit(day, pool) - spent - held}
+        by_model = {}
+        for r in self._conn.execute(
+                "SELECT model, count(*), sum(coalesce(input_tokens,0)+coalesce(output_tokens,0)),"
+                " sum(CASE WHEN cost_basis='unknown' OR cost_basis='error' THEN 1 ELSE 0 END)"
+                " FROM calls WHERE day=? GROUP BY model", (day,)):
+            by_model[r[0] or "?"] = {"calls": r[1], "tokens": int(r[2] or 0),
+                                     "unmetered": int(r[3] or 0)}
+        return {"day": day, "pools": by_pool, "models": by_model}
+
+    @contextmanager
+    def closed(self):
+        try:
+            yield self
+        finally:
+            self._conn.close()
