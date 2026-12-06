@@ -1,0 +1,265 @@
+"""V3 运行时：把 A（认知）、B（目标）与工具串成一次真实的"研究—判断—决策"。
+
+刻意保持薄：不做自己的 agent 框架，只做三件事
+1. **组装**：用 `WorkingSetBuilder` 把规则/账户/状态（永不截断）+ A 召回 + B 目标压成一次调用；
+2. **循环**：模型请求工具 → 这里执行 → 结果回灌，最多 N 步，第 N 步强制收敛；
+3. **回流**：结论写成 A 的 episode（经历层）+ 任务状态；需要时给 outbox 投一条待发消息。
+
+影子模式（用户要求"不下真单"）：本模块**不包含任何下单工具**。交易执行属于受限账本服务，
+由阶段令牌把关；runtime 拿不到令牌就拿不到 `/orders`。这是一条结构性保证，不靠提示词。
+"""
+from __future__ import annotations
+
+import json
+from dataclasses import dataclass, field
+from typing import Any, Callable
+
+from ci.v3.cognition import CognitionStore, estimate_tokens
+from ci.v3.goals import GoalError, GoalStore
+from ci.v3.working_set import WorkingSetBuilder
+
+LLM = Callable[[str], tuple[str, dict]]
+Tool = Callable[..., Any]
+
+MAX_STEPS = 6
+
+
+@dataclass
+class ToolSpec:
+    name: str
+    description: str
+    params: dict[str, str]
+    fn: Tool
+
+
+@dataclass
+class Turn:
+    role: str
+    content: str
+
+
+@dataclass
+class RunResult:
+    task_id: str
+    steps: int = 0
+    tool_calls: list[dict] = field(default_factory=list)
+    conclusion: str = ""
+    outcome: str = "pending"      # concluded | nothing | step_limit | error
+    ok: bool = False
+    error: str = ""
+    tokens: int = 0
+    episode_id: str = ""
+
+    def as_dict(self) -> dict:
+        return {"task_id": self.task_id, "steps": self.steps,
+                "tool_calls": self.tool_calls, "conclusion": self.conclusion,
+                "outcome": self.outcome, "ok": self.ok, "error": self.error,
+                "tokens": self.tokens,
+                "episode_id": self.episode_id}
+
+
+SYSTEM = """你是「投资研究员 Alpha」。你在纯研究模式下工作：
+- 你没有下单能力，也没有订单工具。你能做的是查数据、查自己的记忆、提出/修订研究目标、写出结论。
+- 结论必须落到可检验的东西：你基于什么证据、成立的条件、什么会推翻它。
+- 如果没有值得做的事，直接说"今天没有值得推进的"，这是合格结论。
+
+工具调用格式（每步只能用一种，且必须只输出 JSON）：
+{"tool": "工具名", "args": {...}, "why": "为什么需要它"}
+收敛格式（不再需要工具时）：
+{"conclusion": "...", "learned": "...", "open_question": "...", "evidence": ["..."]}
+"""
+
+
+class Runtime:
+    def __init__(self, *, cognition: CognitionStore, goals: GoalStore, llm: LLM,
+                 tools: list[ToolSpec], project: str = "cognitive-investor",
+                 recall_budget: int = 4000, goal_budget: int = 1500,
+                 max_steps: int = MAX_STEPS) -> None:
+        self.cog = cognition
+        self.goals = goals
+        goals.ref_validator = lambda rid: cognition.node(rid) is not None
+        self.llm = llm
+        self.tools = {t.name: t for t in tools}
+        self.project = project
+        self.builder = WorkingSetBuilder(cognition, goals,
+                                         recall_budget=recall_budget,
+                                         goal_budget=goal_budget)
+        self.max_steps = max_steps
+        # 结构性保证：下单类工具即使被误注册也不会执行
+        self._forbidden = ("order_submit", "submit_order", "trade", "buy", "sell")
+
+    # ---------------- 目标 ----------------
+    def _tool_catalog(self) -> str:
+        lines = []
+        for spec in self.tools.values():
+            params = ", ".join(f"{k}: {v}" for k, v in (spec.params or {}).items()) or "无参数"
+            lines.append(f"- {spec.name}({params})：{spec.description}")
+        return "\n".join(lines) or "（无工具）"
+
+    def plan_goals(self, *, situation: str, max_new: int = 3,
+                   fixed_state: str = "") -> dict:
+        """让模型基于根目标 + 现有认知提出/修订目标；由 GoalStore 的三道门槛把关。"""
+        active = [g for g in self.goals.goals(status="active")]
+        existing = "\n".join(f"- [{g['id']}] {g['title']}｜退条件：{g['falsifier_or_retire'][:60]}"
+                             for g in active) or "（无）"
+        recall = self.cog.recall(situation, budget_tokens=1500, project=self.project)
+        mem = "\n".join(f"- {i['id']}｜{i['text'][:120]}" for i in recall["items"]
+                        if i["kind"] == "node") or "（无）"
+        prompt = (
+            f"{SYSTEM}\n\n## 根目标\n{json.dumps(self.goals.root(), ensure_ascii=False)}\n\n"
+            f"## 当前激活目标\n{existing}\n\n"
+            f"## 可引用的认知（cognition_refs 只能从这里取 id）\n{mem}\n\n"
+            f"## 当前情境\n{situation}\n{fixed_state}\n\n"
+            f"请最多提出 {max_new} 个新目标（或修订/退役已有的），只输出 JSON：\n"
+            '{"propose": [{"title": "...", "desired_state": "...", '
+            '"why_contributes": "到根目标的贡献路径", "cognition_refs": ["nd_..."], '
+            '"falsifier_or_retire": "...", "priority_rationale": "..."}], '
+            '"retire": [{"id": "gl_...", "reason": "..."}], '
+            '"nothing_to_do": false, "why": "..."}')
+        text, usage = self.llm(prompt)
+        data = _json(text) or {}
+        created, retired, rejected = [], [], []
+        for item in (data.get("propose") or [])[:max_new]:
+            try:
+                gid = self.goals.propose(
+                    title=str(item.get("title") or "")[:80],
+                    desired_state=str(item.get("desired_state") or ""),
+                    why_contributes=str(item.get("why_contributes") or ""),
+                    cognition_refs=[r for r in (item.get("cognition_refs") or []) if r],
+                    falsifier_or_retire=str(item.get("falsifier_or_retire") or ""),
+                    priority_rationale=str(item.get("priority_rationale") or ""),
+                    activate=True)
+                created.append(gid)
+            except GoalError as exc:
+                rejected.append({"item": item.get("title"), "why": str(exc)})
+        for item in (data.get("retire") or []):
+            gid = item.get("id")
+            if gid and self.goals.goal(gid):
+                self.goals.retire(gid, reason=str(item.get("reason") or "模型提议退役"))
+                retired.append(gid)
+        return {"created": created, "retired": retired, "rejected": rejected,
+                "nothing_to_do": bool(data.get("nothing_to_do")),
+                "why": data.get("why", ""),
+                "tokens": int((usage or {}).get("total_tokens", 0) or 0)}
+
+    # ---------------- 任务 ----------------
+    def run_task(self, task_id: str, *, situation: str = "",
+                 fixed_state: str = "", max_steps: int | None = None) -> RunResult:
+        task = next((t for t in self.goals.tasks(limit=200) if t["id"] == task_id), None)
+        if not task:
+            return RunResult(task_id=task_id, error="任务不存在")
+        res = RunResult(task_id=task_id)
+        self.goals.set_task_status(task_id, "running")
+        ws = self.builder.build(situation=situation or task["objective"],
+                                project=self.project, fixed_state=fixed_state)
+        catalog = self._tool_catalog()
+        transcript = [f"{SYSTEM}", f"# 可用工具（参数名必须精确一致）\n{catalog}",
+                      f"# 工作集\n{ws.text}",
+                      f"# 当前任务\n{task['objective']}\n约束：{task.get('constraints') or '无'}"]
+        steps = max_steps or self.max_steps
+        seen_calls: dict[str, str] = {}          # (tool+args) → 首次返回摘要，防原地打转
+        for step in range(1, steps + 1):
+            res.steps = step
+            last = step == steps
+            hint = ("\n\n**这是最后一步，必须收敛**：只输出 conclusion。"
+                    if last else "")
+            prompt = "\n\n".join(transcript) + hint
+            try:
+                text, usage = self.llm(prompt)
+            except Exception as exc:                      # noqa: BLE001
+                res.error = f"{type(exc).__name__}: {exc}"
+                res.outcome = "error"
+                break
+            res.tokens += int((usage or {}).get("total_tokens", 0) or 0)
+            data = _json(text)
+            if data is None:
+                transcript.append(f"# 第{step}步\n（输出无法解析为 JSON，重试）")
+                continue
+            if "conclusion" in data:
+                res.conclusion = str(data.get("conclusion") or "")
+                tool_errors = [c for c in res.tool_calls if c.get("error")]
+                # "没有值得推进的"是合法结论，但它不是一次研究产出——分开记，
+                # 否则评估里"放弃"会被算成"成功"（方案 §16.2 明确反对这种口径）。
+                if _is_nothing(res.conclusion):
+                    res.outcome = "nothing"
+                    res.ok = False
+                else:
+                    res.outcome = "concluded" if not tool_errors else "error"
+                    res.ok = res.outcome == "concluded"
+                if tool_errors and not res.error:
+                    res.error = f"工具调用失败 {len(tool_errors)} 次：{tool_errors[0].get('error','')[:160]}"
+                evidence = [str(x) for x in (data.get("evidence") or []) if x]
+                res.episode_id = self.cog.add_episode(
+                    source="v3_runtime", kind="research",
+                    summary=f"[研究 {task['objective'][:40]}] {res.conclusion[:400]}",
+                    project=self.project,
+                    payload={"task_id": task_id, "goal_id": task.get("goal_id"),
+                             "learned": data.get("learned", ""),
+                             "open_question": data.get("open_question", ""),
+                             "evidence": evidence,
+                             "tool_calls": res.tool_calls},
+                    tags=[self.project, "research"])
+                self.builder.mark_used(ws, used_by=f"task:{task_id}",
+                                       outcome="concluded" if res.ok else "failed")
+                break
+            name = str(data.get("tool") or "")
+            if name in self._forbidden:
+                transcript.append(f"# 第{step}步\n工具 `{name}` 不可用：研究模式没有下单权限。")
+                res.tool_calls.append({"tool": name, "blocked": True})
+                continue
+            call_key = f"{name}:{json.dumps(data.get('args') or {}, sort_keys=True, ensure_ascii=False)}"
+            if call_key in seen_calls:
+                transcript.append(
+                    f"# 第{step}步\n**你刚刚已经用相同参数调用过 {name}**，结果就在上面的上下文里。"
+                    f"不要重复调用：要么换参数/换工具，要么现在收敛。")
+                res.tool_calls.append({"tool": name, "args": data.get("args") or {},
+                                       "repeat": True})
+                continue
+            spec = self.tools.get(name)
+            if not spec:
+                transcript.append(f"# 第{step}步\n未知工具 `{name}`；可用：{list(self.tools)}")
+                continue
+            try:
+                out = spec.fn(**(data.get("args") or {}))
+            except Exception as exc:                      # noqa: BLE001
+                out = {"error": f"{type(exc).__name__}: {exc}"}
+            payload = json.dumps(out, ensure_ascii=False, default=str)
+            seen_calls[call_key] = payload[:200]
+            entry = {"tool": name, "args": data.get("args") or {},
+                     "why": data.get("why", ""), "bytes": len(payload)}
+            if isinstance(out, dict) and out.get("error"):
+                entry["error"] = str(out["error"])[:200]
+            res.tool_calls.append(entry)
+            if estimate_tokens(payload) > 3000:            # 工具结果进上下文前先收口
+                payload = payload[:6000] + "…（已截断，需要细节请改参数重查）"
+            transcript.append(f"# 第{step}步\n调用 {name} →\n{payload}")
+        if res.outcome == "pending":
+            res.outcome = "step_limit" if res.steps >= steps else "error"
+        self.goals.set_task_status(task_id, "done" if res.ok else "failed",
+                                   note=res.conclusion[:200] or res.error[:200])
+        return res
+
+
+_NOTHING_PAT = ("没有值得推进", "无事可做", "无需推进", "nothing to do", "没有可推进")
+
+
+def _is_nothing(conclusion: str) -> bool:
+    c = (conclusion or "").strip().lower()
+    return any(p in c for p in _NOTHING_PAT) and len(c) < 120
+
+
+def _json(text: str) -> dict | None:
+    t = (text or "").strip()
+    if t.startswith("```"):
+        t = t.strip("`")
+        t = t.split("\n", 1)[1] if "\n" in t else t
+    try:
+        return json.loads(t)
+    except json.JSONDecodeError:
+        i, j = t.find("{"), t.rfind("}")
+        if i >= 0 and j > i:
+            try:
+                return json.loads(t[i:j + 1])
+            except json.JSONDecodeError:
+                return None
+        return None

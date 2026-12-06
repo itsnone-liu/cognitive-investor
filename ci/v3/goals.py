@@ -21,7 +21,7 @@ import sqlite3
 import uuid
 from datetime import datetime
 from pathlib import Path
-from typing import Any, Iterable
+from typing import Any, Callable, Iterable
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS goals(
@@ -75,6 +75,8 @@ class GoalStore:
         if not root_goal.get("id"):
             raise GoalError("根目标必须有 id")
         self._root = dict(root_goal)          # 只读副本；不落库、不可由模型修改
+        # 由 runtime 注入：判断某个认知 id 是否真实存在（防"引用幻觉"）
+        self.ref_validator: Callable[[str], bool] | None = None
 
     # ---------------- 根目标 ----------------
     def root(self) -> dict[str, Any]:
@@ -93,6 +95,10 @@ class GoalStore:
         refs = [r for r in cognition_refs if r]
         if missing:
             raise GoalError(f"无效目标：缺少 {missing}；目标必须能说明「为什么值得做」和「何时该退」")
+        if self.ref_validator is not None:
+            bad = [r for r in refs if not self.ref_validator(r)]
+            if bad:
+                raise GoalError(f"无效目标：引用了不存在的认知 {bad}——引用必须来自 A 的真实节点")
         if not refs:
             raise GoalError("无效目标：cognition_refs 为空——目标必须引用 A 的认知，"
                             "否则就是模型凭空想出来的任务清单")
