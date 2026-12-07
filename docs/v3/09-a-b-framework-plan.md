@@ -330,12 +330,33 @@ compaction 只清掉 39 条，因为保留比 0.16 的近期尾部原样保留�
 `/new` 是桥级裸切无交接），所以必须过桥；且触发权在桥则切换可靠，
 不依赖模型是否"想起来"该切。
 
-### 4.1 CI 侧对应改造（优先级低于 A 学习闭环，可并行）
+### 4.1 CI 侧对应改造 ✅ 已完成（`fb4a99b` `e57a6ca`）
 
-1. `ci/v3/runtime.py` 的 transcript 是**纯 append**（6 处 append，无删除）
-   → 改有界（最近 N 步 + 摘要）。
-2. `tasks.checkpoint` **在用但语义没用**（5 条全是"今天没有值得推进的"）
-   → 存结构化续跑状态（下一步做什么、已排除什么、数据截止日）。
+1. ✅ **transcript 有界化**：原来**纯 append**（6 处 append，无删除），
+   工具结果全堆在里面。现在超阈值保留头（SYSTEM/工具目录/工作集/**当前任务**）
+   与尾（最近 N 步），中间压成摘要。实测 8K 阈值下提示词稳定在 ~13K。
+   **测试抓到一个真 bug**：head 原本只取 [:3]，把"当前任务目标"折叠掉了。
+2. ✅ **外置 checkpoint**（`ci/v3/checkpoint.py`）：独立文件、原子写，
+   不随上下文压缩丢失。存 objective/goal_id/steps_done/data_cutoff/
+   confirmed_facts（带来源）/**excluded**/blocked_on/open_questions。
+
+   **`excluded` 是省 token 的关键**——实测 5 次研究里 4 次撞同一堵墙
+   （"market_bars 只返回日线"）。现在工具失败即记进 excluded，
+   下一轮提示词里明说"这些已经试过并确认走不通，不要再试"。
+
+   实测 5 次自主研究的 summary 全是"今天没有值得推进的"，
+   但 payload 的 `learned` 字段写满详实诊断——**长任务的诊断在摘要层被丢掉了**。
+   这就是"状态存在上下文里"的必然结果，checkpoint 专门解决它。
+
+3. ✅ `tasks.checkpoint` 语义修复：分解出的步骤落库时写**结构化续跑状态**
+   （action/deliverable/needs/give_up_if/est_minutes 的 JSON）。
+
+4. ⬜ **桥侧交接**（unload+create + checkpoint 注入）——需 Hermes 施工，
+   文档已就绪。
+
+**为什么不用模型总结 checkpoint**：checkpoint 是有损压缩，用主模型压会引入
+自我美化，也可能漏掉关键细节（正是上面 `learned` 被丢的教训）。
+所以这里**由代码维护**（结构化累积），模型只负责填空部分。
 
 ## 5. 阶段总表
 
@@ -348,7 +369,7 @@ compaction 只清掉 39 条，因为保留比 0.16 的近期尾部原样保留�
 | **P1'** | A-1：evolve 容量 + project 回填 | 本项目视野 184 → 123；memoryMaxChars → 160000 | 备份 + 停桥窗口 | — | ✅ 实测 22 秒窗口 |
 | **P2** | CI 侧 B02（目标选择） | 不再取 active[0]；真实数据选中"尾盘异常放量阈值标定" | git revert | P0 | ✅ `bc76ee2` |
 | **P2'** | CI 侧"目标→步骤"层 | 每目标有可执行步骤；checkpoint 是结构化续跑状态 | git revert | P2 | ✅ `e918937` |
-| **P3** | 会话治理步骤 2–4：checkpoint + 交接（CI 专属） | 切会话后新会话含 checkpoint；连续 3 次交接目标不漂移 | 配置开关关 | P1 | ⬜ 待做 |
+| **P3** | 会话治理步骤 2–4：checkpoint + 交接（CI 专属） | 切会话后新会话含 checkpoint；连续 3 次交接目标不漂移 | 配置开关关 | P1 | 🟡 CI 侧完成（`fb4a99b` `e57a6ca`）：checkpoint + transcript 有界化；桥侧交接待 Hermes |
 | **P4** | B04 blocked 自动复评 + B05 状态校验 | blocked 目标在资源补上后自动恢复 | git revert | P2, P3 | ✅ `36cbd43`（B04/B05 已做；P3 依赖未满足，暂未接入端到端） |
 | **P5** | CI 接入 DSH runtime（工具面换成 DSH 真工具） | CI 能用 bash/web/subagent | git revert | P3 | ⬜ 待做 |
 | **P6** | A-2：dsh-learning 注入通道 A/B（隔离 profile） | 重复无效探索率下降 | 不上生产即回滚 | P0'', P2 | ⬜ 待做 |
