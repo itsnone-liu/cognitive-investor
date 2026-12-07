@@ -28,6 +28,7 @@ from ci.tools.gateway_client import GatewayClient            # noqa: E402
 from ci.v3.budget import BudgetExceeded, BudgetGateway       # noqa: E402
 from ci.v3.cognition import CognitionStore                   # noqa: E402
 from ci.v3.goals import GoalStore                            # noqa: E402
+from ci.v3.goal_selection import select_goal                  # noqa: E402
 from ci.v3.notify import feishu_sender, send_pending         # noqa: E402
 from ci.v3.outbox import Outbox                              # noqa: E402
 from ci.v3.runtime import Runtime                            # noqa: E402
@@ -127,11 +128,34 @@ def main(argv: list[str] | None = None) -> int:
                                         api=_sender()).as_dict())
         return 0
 
-    goal = active[0]
+    # 2026-12-07 修 B02：原来固定 `goal = active[0]`——按创建顺序取第一个 active。
+    # 这让自主性退化成"按顺序干活"。现在按证据选：可续跑的任务、认知支撑度
+    # （active vs candidate，只验存在是审阅 B05 指出的问题）、不确定性、
+    # 阻塞年龄、复评时效。选择依据全部留痕，可审计可复现。
+    goal, candidates = select_goal(goals, cog=cog)
+    if goal is None:
+        msg = "今天没有值得推进的目标：" + (plan.get("why") or "（候选为空）")
+        print(msg)
+        if args.send and chat_id:
+            mailbox.enqueue(kind="report", body=msg, dedup_key=f"idle-{today}",
+                            why_now="主动性循环：本轮无目标可推进", urgency="normal")
+            print("投递:", send_pending(mailbox, chat_id=chat_id,
+                                        api=_sender()).as_dict())
+        return 0
+    print("目标选择:", json.dumps([c.as_dict() for c in candidates], ensure_ascii=False)[:900])
+
     # 2) 任务 + 研究
-    tid = goals.add_task(objective=f"研究：{goal['title']}——{goal['desired_state'][:80]}",
-                         goal_id=goal["id"], constraints="只读数据、无下单权限、免费资源",
-                         budget_tokens=500_000, expected_artifact="带边界与反例的结论")
+    # 有可续跑的未完成任务 → 续跑它，不新建（新建会丢掉上轮的断点与上下文）。
+    resumable = next((c.resumable_task for c in candidates
+                       if c.id == goal["id"] and c.resumable_task), None)
+    if resumable:
+        tid = resumable["id"]
+        goals.set_task_status(tid, "running", note="主动性循环续跑")
+        print(f"续跑任务: {tid}")
+    else:
+        tid = goals.add_task(objective=f"研究：{goal['title']}——{goal['desired_state'][:80]}",
+                             goal_id=goal["id"], constraints="只读数据、无下单权限、免费资源",
+                             budget_tokens=500_000, expected_artifact="带边界与反例的结论")
     res = rt.run_task(tid, situation=situation, fixed_state=fixed_state)
     print("研究:", json.dumps(res.as_dict(), ensure_ascii=False)[:900])
 
