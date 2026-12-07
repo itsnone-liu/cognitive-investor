@@ -44,7 +44,8 @@ class RunResult:
     steps: int = 0
     tool_calls: list[dict] = field(default_factory=list)
     conclusion: str = ""
-    outcome: str = "pending"      # concluded | nothing | step_limit | error
+    outcome: str = "pending"      # concluded | nothing | blocked | step_limit | error
+    blocked_on: str = ""          # 缺什么（数据/权限/资源），空=没缺
     ok: bool = False
     error: str = ""
     tokens: int = 0
@@ -53,7 +54,8 @@ class RunResult:
     def as_dict(self) -> dict:
         return {"task_id": self.task_id, "steps": self.steps,
                 "tool_calls": self.tool_calls, "conclusion": self.conclusion,
-                "outcome": self.outcome, "ok": self.ok, "error": self.error,
+                "outcome": self.outcome, "blocked_on": self.blocked_on,
+                "ok": self.ok, "error": self.error,
                 "tokens": self.tokens,
                 "episode_id": self.episode_id}
 
@@ -66,7 +68,8 @@ SYSTEM = """你是「投资研究员 Alpha」。你在纯研究模式下工作�
 工具调用格式（每步只能用一种，且必须只输出 JSON）：
 {"tool": "工具名", "args": {...}, "why": "为什么需要它"}
 收敛格式（不再需要工具时）：
-{"conclusion": "...", "learned": "...", "open_question": "...", "evidence": ["..."]}
+{"conclusion": "...", "learned": "...", "open_question": "...", "evidence": ["..."],
+ "blocked_on": "（可选）缺什么才能继续：具体到数据/权限/资源；没有就省略"}
 """
 
 
@@ -162,7 +165,9 @@ class Runtime:
                       f"# 当前任务\n{task['objective']}\n约束：{task.get('constraints') or '无'}"]
         steps = max_steps or self.max_steps
         seen_calls: dict[str, str] = {}          # (tool+args) → 首次返回摘要，防原地打转
-        for step in range(1, steps + 1):
+        step = 0
+        while step < steps:                      # 重复调用被拦下时不消耗步数
+            step += 1
             res.steps = step
             last = step == steps
             hint = ("\n\n**这是最后一步，必须收敛**：只输出 conclusion。"
@@ -192,13 +197,20 @@ class Runtime:
                 tool_errors = [c for c in res.tool_calls if c.get("error")]
                 # "没有值得推进的"是合法结论，但它不是一次研究产出——分开记，
                 # 否则评估里"放弃"会被算成"成功"（方案 §16.2 明确反对这种口径）。
-                if _is_nothing(res.conclusion):
+                blocked = str(data.get("blocked_on") or "").strip()
+                if blocked:
+                    # 缺数据/权限不是"无事可做"：要标 blocked 并让上层去申请资源，
+                    # 否则模型会把"我拿不到数据"说成"今天没什么可做"，两种状态混成一个。
+                    res.blocked_on = blocked
+                    res.outcome = "blocked"
+                    res.ok = False
+                elif _is_nothing(res.conclusion):
                     res.outcome = "nothing"
                     res.ok = False
                 else:
                     res.outcome = "concluded" if not tool_errors else "error"
                     res.ok = res.outcome == "concluded"
-                if tool_errors and not res.error:
+                if tool_errors and not res.error and res.outcome != "blocked":
                     res.error = f"工具调用失败 {len(tool_errors)} 次：{tool_errors[0].get('error','')[:160]}"
                 evidence = [str(x) for x in (data.get("evidence") or []) if x]
                 res.episode_id = self.cog.add_episode(
@@ -226,6 +238,7 @@ class Runtime:
                     f"不要重复调用：要么换参数/换工具，要么现在收敛。")
                 res.tool_calls.append({"tool": name, "args": data.get("args") or {},
                                        "repeat": True})
+                step -= 1                        # 不占步数，但仍留痕
                 continue
             spec = self.tools.get(name)
             if not spec:

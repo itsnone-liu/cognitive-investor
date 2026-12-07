@@ -236,3 +236,15 @@ def test_min_evidence_required_before_conclusion(env) -> None:
     res = rt.run_task(tid)
     assert res.ok and res.outcome == "concluded"
     assert len([c for c in res.tool_calls if c.get("tool") == "peek"]) == 2
+
+
+def test_blocked_on_is_not_nothing(env) -> None:
+    """缺数据要报 blocked，不能算成"无事可做"——这是两种完全不同的状态。"""
+    cog, goals = env
+    rt = Runtime(cognition=cog, goals=goals, tools=[],
+                 llm=_tool_calls({"conclusion": "无法计算 pm/am",
+                                  "blocked_on": "缺 510300 当日分钟线（网关只有日线）"}))
+    tid = goals.add_task(objective="标定 pm/am 阈值")
+    res = rt.run_task(tid)
+    assert res.outcome == "blocked" and res.ok is False
+    assert "分钟线" in res.blocked_on

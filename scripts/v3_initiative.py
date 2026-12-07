@@ -34,6 +34,7 @@ from ci.v3.runtime import Runtime                            # noqa: E402
 
 sys.path.insert(0, str(ROOT / "scripts"))
 from v3_shadow_run import _env, build_tools, yaml_load        # noqa: E402
+from ci.v3.remote_data import MinuteBridge                    # noqa: E402
 
 WS = Path.home() / ".dsh-v3"
 BASE_URL = "https://token-plan.cn-beijing.maas.aliyuncs.com/compatible-mode/v1"
@@ -105,8 +106,9 @@ def main(argv: list[str] | None = None) -> int:
         spent["tokens"] += n
         return comp.text, {"total_tokens": n}
 
+    bridge = MinuteBridge(WS / "data" / "intraday_cache.db")
     rt = Runtime(cognition=cog, goals=goals, llm=llm_call,
-                 tools=build_tools(gw, cog, goals), project="cognitive-investor",
+                 tools=build_tools(gw, cog, goals, bridge), project="cognitive-investor",
                  max_steps=args.max_steps, min_tool_calls=2)
 
     # 1) 目标：提出/修订/退役
@@ -138,6 +140,13 @@ def main(argv: list[str] | None = None) -> int:
         body = (f"目标：{goal['title']}\n结论：{res.conclusion[:600]}\n"
                 f"（工具 {len(res.tool_calls)} 次，token {res.tokens}）")
         kind, why = "research", "主动性循环产出新结论"
+    elif res.outcome == "blocked":
+        # 它自己发现缺东西 → 目标标 blocked + 发资源申请（这是"在限制内想办法"的正路）
+        goals.set_status(goal["id"], "blocked", reason=res.blocked_on[:200])
+        body = (f"目标：{goal['title']}\n卡点：{res.blocked_on}\n"
+                f"我已经试过：{', '.join(c['tool'] for c in res.tool_calls if c.get('tool')) or '无'}\n"
+                f"需要你决定：是否提供该数据/权限（免费可得的我可以自己去拿）")
+        kind, why = "resource_request", "研究被数据缺口卡住，需要授权或采购"
     elif res.outcome == "nothing":
         body = f"目标：{goal['title']}\n本轮判断：今天没有值得推进的（{res.conclusion[:120]}）"
         kind, why = "report", "主动性循环：主动选择不做"
@@ -146,7 +155,7 @@ def main(argv: list[str] | None = None) -> int:
         kind, why = "anomaly", "研究未完成，可能需要用户介入"
     mailbox.enqueue(kind=kind, body=body, dedup_key=f"init-{today}-{goal['id']}",
                     why_now=why, task_id=tid, goal_id=goal["id"],
-                    urgency="urgent" if kind == "anomaly" else "normal")
+                    urgency="urgent" if kind in ("anomaly", "resource_request") else "normal")
     if args.send and chat_id:
         print("投递:", send_pending(mailbox, chat_id=chat_id, api=_sender()).as_dict())
     else:

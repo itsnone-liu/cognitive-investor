@@ -27,6 +27,7 @@ from ci.v3.budget import BudgetExceeded, BudgetGateway       # noqa: E402
 from ci.v3.cognition import CognitionStore                   # noqa: E402
 from ci.v3.goals import GoalStore                            # noqa: E402
 from ci.v3.outbox import Outbox                              # noqa: E402
+from ci.v3.remote_data import MinuteBridge                    # noqa: E402
 from ci.v3.runtime import Runtime, ToolSpec                  # noqa: E402
 
 WS = Path.home() / ".dsh-v3"
@@ -46,7 +47,8 @@ def _env(name: str, *files: str) -> str:
     return ""
 
 
-def build_tools(gw_client: GatewayClient, cog: CognitionStore, goals: GoalStore) -> list[ToolSpec]:
+def build_tools(gw_client: GatewayClient, cog: CognitionStore, goals: GoalStore,
+                bridge: MinuteBridge | None = None) -> list[ToolSpec]:
     def freshness() -> dict:
         return gw_client._get("/market/freshness")
 
@@ -83,7 +85,34 @@ def build_tools(gw_client: GatewayClient, cog: CognitionStore, goals: GoalStore)
                             "falsifier": g["falsifier_or_retire"][:120]}
                            for g in goals.goals(status="active")]}
 
+    def intraday_pm_am(code: str, date: str) -> dict:
+        if bridge is None:
+            return {"error": "分钟数据桥未启用"}
+        return bridge.pm_am_ratio(code, date)
+
+    def intraday_pm_am_batch(codes: list[str], dates: list[str]) -> dict:
+        if bridge is None:
+            return {"error": "分钟数据桥未启用"}
+        codes = codes if isinstance(codes, list) else [str(codes)]
+        dates = dates if isinstance(dates, list) else [str(dates)]
+        return bridge.pm_am_batch(codes, dates)
+
+    def intraday_minutes(code: str, date: str) -> dict:
+        if bridge is None:
+            return {"error": "分钟数据桥未启用"}
+        out = bridge.minutes(code, date)
+        rows = out["rows"][-12:]
+        return {"code": out["code"], "trade_date": out["trade_date"], "rows": len(out["rows"]),
+                "source": out["source"], "last_bars": rows}
+
     return [
+        ToolSpec("intraday_pm_am", "算某标的某日的下午/上午成交额比（pm/am），并给尾盘 6 根 bar",
+                 {"code": "str", "date": "str"}, intraday_pm_am),
+        ToolSpec("intraday_pm_am_batch",
+                 "批量算多标的多日期的 pm/am（一次最多 40 组，样本研究用这个）",
+                 {"codes": "list[str]", "dates": "list[str]"}, intraday_pm_am_batch),
+        ToolSpec("intraday_minutes", "取某标的某日的分钟线末段（240 根里的最后 12 根）",
+                 {"code": "str", "date": "str"}, intraday_minutes),
         ToolSpec("market_freshness", "检查行情/资金数据截止日期，判断能做什么", {}, freshness),
         ToolSpec("market_bars", "取个股/指数日线（不复权）", {"code": "str", "limit": "int"}, bars),
         ToolSpec("market_quotes", "批量取最近一根日线", {"codes": "list[str]"}, quotes),
@@ -163,8 +192,9 @@ def main(argv: list[str] | None = None) -> int:
         spent["tokens"] += n
         return comp.text, {"total_tokens": n}
 
+    bridge = MinuteBridge(WS / "data" / "intraday_cache.db")
     rt = Runtime(cognition=cog, goals=goals, llm=llm_call,
-                 tools=build_tools(gw_client, cog, goals), project="cognitive-investor",
+                 tools=build_tools(gw_client, cog, goals, bridge), project="cognitive-investor",
                  max_steps=args.max_steps, min_tool_calls=2)
 
     print("=== 第 1 步：目标 ===")
