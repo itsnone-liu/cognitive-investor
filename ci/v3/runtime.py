@@ -15,6 +15,7 @@ from dataclasses import dataclass, field
 from typing import Any, Callable
 
 from ci.v3.cognition import CognitionStore, estimate_tokens
+from ci.v3.checkpoint import Checkpoint, CheckpointStore
 from ci.v3.decompose import decompose_goal
 from ci.v3.goals import GoalError, GoalStore
 from ci.v3.working_set import WorkingSetBuilder
@@ -78,7 +79,8 @@ class Runtime:
     def __init__(self, *, cognition: CognitionStore, goals: GoalStore, llm: LLM,
                  tools: list[ToolSpec], project: str = "cognitive-investor",
                  recall_budget: int = 4000, goal_budget: int = 1500,
-                 max_steps: int = MAX_STEPS, min_tool_calls: int = 0) -> None:
+                 max_steps: int = MAX_STEPS, min_tool_calls: int = 0,
+                 checkpoints: "CheckpointStore | None" = None) -> None:
         self.cog = cognition
         self.goals = goals
         goals.ref_validator = lambda rid: cognition.node(rid) is not None
@@ -92,12 +94,23 @@ class Runtime:
                                          recall_budget=recall_budget,
                                          goal_budget=goal_budget)
         self.max_steps = max_steps
+        # 外置状态存储（会话外，不随上下文压缩丢失）。None = 不启用。
+        self.checkpoints = checkpoints
         # 最小证据要求：没真正查过东西就说"没有值得推进的"，先提醒一次再允许收敛。
         # 实测：不设这条，模型第一步就丢一句"无事可做"交差。默认 0（库语义），
         # 研究型入口（shadow/initiative）设 2。
         self.min_tool_calls = min_tool_calls
         # 结构性保证：下单类工具即使被误注册也不会执行
         self._forbidden = ("order_submit", "submit_order", "trade", "buy", "sell")
+
+    def _save_checkpoint(self, checkpoint: "Checkpoint | None") -> None:
+        """把外置状态落盘。写失败不许影响主流程（checkpoint 是增强不是前提）。"""
+        if checkpoint is None or self.checkpoints is None:
+            return
+        try:
+            self.checkpoints.save(checkpoint)
+        except OSError:
+            pass
 
     # ---------------- 目标 ----------------
     def _tool_catalog(self) -> str:
@@ -197,9 +210,34 @@ class Runtime:
         ws = self.builder.build(situation=situation or task["objective"],
                                 project=self.project, fixed_state=fixed_state)
         catalog = self._tool_catalog()
+
+        # 2026-12-07：加载外置 checkpoint（会话外，不随上下文压缩丢失）。
+        # 实测 5 次自主研究的 summary 全是"今天没有值得推进的"，但 payload 的
+        # learned 字段写满详实诊断——长任务的诊断在摘要层被丢掉了。
+        cp = None
+        if self.checkpoints is not None:
+            cp = self.checkpoints.load(task_id)
+            if cp is None:
+                cp = Checkpoint(task_id=task_id, objective=str(task.get("objective") or ""),
+                                goal_id=str(task.get("goal_id") or ""))
+            cp.objective = cp.objective or str(task.get("objective") or "")
+            cp.goal_id = cp.goal_id or str(task.get("goal_id") or "")
+            cp.token_estimate = estimate_tokens(task.get("objective") or "")
+
+        progress_block = ""
+        if cp is not None:
+            body = cp.as_prompt(max_chars=900)
+            if body:
+                progress_block = f"\n\n# 上轮进度（外置状态，不在上下文里，别重新摸索）\n{body}"
+            if cp.excluded:
+                # 已排除的路径直接告诉模型——省掉重复撞同一个墙
+                progress_block += ("\n\n**这些已经试过并确认走不通，不要再试**："
+                                   + "；".join(cp.excluded[-4:]))
+
         transcript = [f"{SYSTEM}", f"# 可用工具（参数名必须精确一致）\n{catalog}",
                       f"# 工作集\n{ws.text}",
-                      f"# 当前任务\n{task['objective']}\n约束：{task.get('constraints') or '无'}"]
+                      f"# 当前任务\n{task['objective']}\n约束：{task.get('constraints') or '无'}"
+                      + progress_block]
         steps = max_steps or self.max_steps
         seen_calls: dict[str, str] = {}          # (tool+args) → 首次返回摘要，防原地打转
         step = 0
@@ -265,6 +303,17 @@ class Runtime:
                 self.cog.record_episode_inputs(res.episode_id, ws.injected_nodes)
                 self.builder.mark_used(ws, used_by=f"task:{task_id}",
                                        outcome="concluded" if res.ok else "failed")
+                # 结论落进外置状态：下一轮续跑时"已确认的事实"仍在。
+                if cp is not None:
+                    learned = str(data.get("learned") or "").strip()
+                    if learned:
+                        cp.confirm(learned[:400], source=res.episode_id or "")
+                    open_q = str(data.get("open_question") or "").strip()
+                    if open_q:
+                        cp.ask(open_q[:200])
+                    if blocked:
+                        cp.blocked_on = blocked[:300]
+                    self._save_checkpoint(cp)
                 break
             name = str(data.get("tool") or "")
             if name in self._forbidden:
@@ -298,6 +347,17 @@ class Runtime:
             if estimate_tokens(payload) > 3000:            # 工具结果进上下文前先收口
                 payload = payload[:6000] + "…（已截断，需要细节请改参数重查）"
             transcript.append(f"# 第{step}步\n调用 {name} →\n{payload}")
+            # 外置状态：工具失败 = 这条路走不通，记进 excluded 下轮不再试；
+            # 成功则记入已完成步骤。这是省 token 的关键（实测 5 次研究里
+            # 4 次撞同一个墙："market_bars 只返回日线"）。
+            if cp is not None:
+                if entry.get("error"):
+                    cp.exclude(f"{name}({json.dumps(entry.get('args') or {}, ensure_ascii=False)[:60]}) "
+                               f"→ {entry['error'][:80]}")
+                else:
+                    cp.note_done(f"{name} 成功")
+                    cp.token_estimate = estimate_tokens("\n".join(transcript))
+                self._save_checkpoint(cp)
         if res.outcome == "pending":
             res.outcome = "step_limit" if res.steps >= steps else "error"
         self.goals.set_task_status(task_id, "done" if res.ok else "failed",
