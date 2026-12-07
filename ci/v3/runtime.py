@@ -82,6 +82,9 @@ class Runtime:
         self.cog = cognition
         self.goals = goals
         goals.ref_validator = lambda rid: cognition.node(rid) is not None
+        # 2026-12-07 修 B05：认知引用还要验**状态**——candidate（候选）
+        # 认知还没确立，拿它支撑目标等于建在沙上。
+        goals.ref_status = lambda rid: (cognition.node(rid) or {}).get("status")
         self.llm = llm
         self.tools = {t.name: t for t in tools}
         self.project = project

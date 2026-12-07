@@ -77,6 +77,15 @@ class GoalStore:
         self._root = dict(root_goal)          # 只读副本；不落库、不可由模型修改
         # 由 runtime 注入：判断某个认知 id 是否真实存在（防"引用幻觉"）
         self.ref_validator: Callable[[str], bool] | None = None
+        # 2026-12-07 修 B05：认知引用的**状态**校验器。
+        # 原先只有 ref_validator（验存在），于是目标可以引用 candidate（候选）
+        # 认知——拿没确立的判断当已确立用，目标建在沙上。
+        # 这个校验器返回该认知的 status；GoalStore 据此决定是否拒收。
+        self.ref_status: Callable[[str], str | None] | None = None
+        # 允许引用哪些状态的认知（默认只允许 active）。
+        # superseded/retired 是历史版本，不该支撑新目标；
+        # candidate 是"尚未确立"，也拒（要引就引 active）。
+        self.allowed_ref_statuses: tuple[str, ...] = ("active",)
 
     # ---------------- 根目标 ----------------
     def root(self) -> dict[str, Any]:
@@ -99,6 +108,19 @@ class GoalStore:
             bad = [r for r in refs if not self.ref_validator(r)]
             if bad:
                 raise GoalError(f"无效目标：引用了不存在的认知 {bad}——引用必须来自 A 的真实节点")
+        # 2026-12-07 修 B05：存在 ≠ 可用。candidate 认知还没确立，
+        # 拿它支撑目标等于建在沙上——只有 active 的认知能支撑新目标。
+        if self.ref_status is not None:
+            wrong = []
+            for r in refs:
+                status = self.ref_status(r)
+                if status is not None and status not in self.allowed_ref_statuses:
+                    wrong.append(f"{r}({status})")
+            if wrong:
+                raise GoalError(
+                    f"无效目标：引用了未确立的认知 {wrong}——"
+                    f"只有 {'/'.join(self.allowed_ref_statuses)} 的认知能支撑目标"
+                    f"（candidate 是候选、superseded/retired 是历史版本）")
         if not refs:
             raise GoalError("无效目标：cognition_refs 为空——目标必须引用 A 的认知，"
                             "否则就是模型凭空想出来的任务清单")

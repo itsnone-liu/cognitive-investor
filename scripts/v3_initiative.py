@@ -26,6 +26,7 @@ from ci.config import ModelTarget                            # noqa: E402
 from ci.llm import client as llm_client                      # noqa: E402
 from ci.tools.gateway_client import GatewayClient            # noqa: E402
 from ci.v3.budget import BudgetExceeded, BudgetGateway       # noqa: E402
+from ci.v3.blocked_review import review_blocked_goals        # noqa: E402
 from ci.v3.cognition import CognitionStore                   # noqa: E402
 from ci.v3.goals import GoalStore                            # noqa: E402
 from ci.v3.goal_selection import select_goal                  # noqa: E402
@@ -40,6 +41,17 @@ from ci.v3.remote_data import MinuteBridge                    # noqa: E402
 WS = Path.home() / ".dsh-v3"
 BASE_URL = "https://token-plan.cn-beijing.maas.aliyuncs.com/compatible-mode/v1"
 
+# B04 的能力映射表：{卡点文本片段 → 能力名}。
+# 卡点是人/模型写的自由文本，没法可靠地反推能力名，所以这张表由人维护。
+# 复评器做的是"对照"：卡点片段在不在表里 → 对应能力现在能不能用。
+# 能力名必须与实际注册的工具名一致（available = list(rt.tools.keys())）。
+BLOCKER_CAPABILITY_MAP = {
+    "批量获取历史日内分钟线": "intraday_minutes_batch",
+    "历史 pm/am 分段成交额": "pmam_history_bulk",
+    "批量日内分钟数据": "intraday_minutes_batch",
+    "分钟数据": "intraday_minutes",
+}
+
 
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser()
@@ -48,6 +60,10 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--model", default="deepseek-v4-pro")
     ap.add_argument("--max-goals", type=int, default=2)
     ap.add_argument("--max-steps", type=int, default=8)
+    ap.add_argument("--no-blocked-review", action="store_true",
+                    help="跳过 B04 的 blocked 目标复评")
+    ap.add_argument("--dry-run-blocked-review", action="store_true",
+                    help="复评只报告不落库（默认就是报告，需要显式落库）")
     args = ap.parse_args(argv)
 
     cfg = yaml_load(WS / "config" / "v3.yaml")
@@ -116,6 +132,19 @@ def main(argv: list[str] | None = None) -> int:
     plan = rt.plan_goals(situation=situation, max_new=args.max_goals, fixed_state=fixed_state)
     print("目标:", json.dumps({k: plan[k] for k in ("created", "retired", "rejected",
                                                   "nothing_to_do")}, ensure_ascii=False))
+
+    # 1b) B04：blocked 目标自动复评——资源补上就自己回来。
+    #     不靠时间，靠证据：卡点文本里提到的能力，现在能用了吗？
+    #     能力映射表由调用方给（卡点是人写的自由文本，没法从文本反推能力名）。
+    if not args.no_blocked_review:
+        review = review_blocked_goals(
+            goals,
+            capability_map=BLOCKER_CAPABILITY_MAP,
+            available=list(rt.tools.keys()),
+            dry_run=args.dry_run_blocked_review,
+        )
+        if review.checked:
+            print("blocked 复评:", json.dumps(review.as_dict(), ensure_ascii=False)[:600])
 
     active = goals.goals(status="active")
     if not active:
