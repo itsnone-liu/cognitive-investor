@@ -158,13 +158,23 @@ def _research_topic(ep: dict) -> str:
 
     runtime 写的 summary 形如 `[研究 <objective 前40字>] <结论>`。
     payload 里的 task_id / goal_id 是任务维度不是主题维度，所以用 summary。
+
+    注意 objective 本身常以"研究："开头（任务生成器拼的），这里剥掉，
+    让"研究：X" 与 "X" 归为同一主题。
     """
     summary = str(ep.get("summary") or "")
+    topic = ""
     if summary.startswith("[研究 "):
         end = summary.find("]")
         if end > 0:
-            return summary[5:end].strip()
-    return summary[:40].strip() or "未命名研究"
+            topic = summary[len("[研究 "):end].strip()
+    if not topic:
+        topic = summary[:40].strip()
+    for prefix in ("研究：", "研究:", "课题：", "课题:"):
+        if topic.startswith(prefix):
+            topic = topic[len(prefix):].strip()
+            break
+    return topic or "未命名研究"
 
 
 # ---------------------------------------------------------------- 晋升判定
