@@ -27,6 +27,7 @@ from ci.llm import client as llm_client                      # noqa: E402
 from ci.tools.gateway_client import GatewayClient            # noqa: E402
 from ci.v3.budget import BudgetExceeded, BudgetGateway       # noqa: E402
 from ci.v3.blocked_review import review_blocked_goals        # noqa: E402
+from ci.v3.checkpoint import CheckpointStore                # noqa: E402
 from ci.v3.cognition import CognitionStore                   # noqa: E402
 from ci.v3.goals import GoalStore                            # noqa: E402
 from ci.v3.goal_selection import select_goal                  # noqa: E402
@@ -126,7 +127,8 @@ def main(argv: list[str] | None = None) -> int:
     bridge = MinuteBridge(WS / "data" / "intraday_cache.db")
     rt = Runtime(cognition=cog, goals=goals, llm=llm_call,
                  tools=build_tools(gw, cog, goals, bridge), project="cognitive-investor",
-                 max_steps=args.max_steps, min_tool_calls=2)
+                 max_steps=args.max_steps, min_tool_calls=2,
+                 checkpoints=CheckpointStore(WS / "checkpoints"))
 
     # 1) 目标：提出/修订/退役
     plan = rt.plan_goals(situation=situation, max_new=args.max_goals, fixed_state=fixed_state)

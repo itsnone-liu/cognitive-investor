@@ -80,7 +80,9 @@ class Runtime:
                  tools: list[ToolSpec], project: str = "cognitive-investor",
                  recall_budget: int = 4000, goal_budget: int = 1500,
                  max_steps: int = MAX_STEPS, min_tool_calls: int = 0,
-                 checkpoints: "CheckpointStore | None" = None) -> None:
+                 checkpoints: "CheckpointStore | None" = None,
+                 transcript_max_chars: int = 24_000,
+                 transcript_keep_steps: int = 4) -> None:
         self.cog = cognition
         self.goals = goals
         goals.ref_validator = lambda rid: cognition.node(rid) is not None
@@ -96,6 +98,9 @@ class Runtime:
         self.max_steps = max_steps
         # 外置状态存储（会话外，不随上下文压缩丢失）。None = 不启用。
         self.checkpoints = checkpoints
+        # transcript 有界：超过 max_chars 就把中段折叠成摘要（关键信息在 checkpoint 里）。
+        self.transcript_max_chars = int(transcript_max_chars)
+        self.transcript_keep_steps = max(1, int(transcript_keep_steps))
         # 最小证据要求：没真正查过东西就说"没有值得推进的"，先提醒一次再允许收敛。
         # 实测：不设这条，模型第一步就丢一句"无事可做"交差。默认 0（库语义），
         # 研究型入口（shadow/initiative）设 2。
@@ -241,6 +246,30 @@ class Runtime:
         steps = max_steps or self.max_steps
         seen_calls: dict[str, str] = {}          # (tool+args) → 首次返回摘要，防原地打转
         step = 0
+
+        def _compact_transcript() -> None:
+            """把 transcript 收口到有界大小（保留头尾，中间压成摘要）。
+
+            2026-12-07：transcript 原来是**纯 append**（工具结果全堆在里面），
+            长任务里前几步的结果全在上下文里，越跑越贵。
+            现在超阈值时：保留前 4 段（系统提示/工具目录/工作集/**当前任务**——
+            这些不能丢）和最近 N 段，中间压成一段摘要。
+
+            **被压掉的内容不丢**——关键信息已经进了外置 checkpoint
+            （confirmed_facts / excluded / steps_done），那才是续跑依据。
+            """
+            limit = self.transcript_max_chars
+            total = sum(len(t) for t in transcript)
+            if total <= limit or len(transcript) <= 6:
+                return
+            head = transcript[:4]          # SYSTEM / 工具目录 / 工作集 / 当前任务
+            tail = transcript[-self.transcript_keep_steps:]
+            dropped = len(transcript) - len(head) - len(tail)
+            summary = (f"# 中间 {dropped} 步已折叠（工具结果太长）。"
+                       f"关键结论与已排除路径在『上轮进度』里，"
+                       f"需要细节请重新调用工具（不要凭记忆断言）。")
+            transcript[:] = head + [summary] + tail
+
         while step < steps:                      # 重复调用被拦下时不消耗步数
             step += 1
             res.steps = step
@@ -347,6 +376,7 @@ class Runtime:
             if estimate_tokens(payload) > 3000:            # 工具结果进上下文前先收口
                 payload = payload[:6000] + "…（已截断，需要细节请改参数重查）"
             transcript.append(f"# 第{step}步\n调用 {name} →\n{payload}")
+            _compact_transcript()
             # 外置状态：工具失败 = 这条路走不通，记进 excluded 下轮不再试；
             # 成功则记入已完成步骤。这是省 token 的关键（实测 5 次研究里
             # 4 次撞同一个墙："market_bars 只返回日线"）。
