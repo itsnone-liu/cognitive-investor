@@ -100,6 +100,42 @@ EMPTY_RESPONSE/RATE_LIMIT/SERVER/TIMEOUT/TRANSPORT）→ SDK 层不重试；
 6. 12-06 的周报渲染的是被污染的 active 集合，需重发；
 7. **在 1–4 完成前保持影子模式不开注入。**
 
+#### 2026-12-07 收尾：1–4 已完成
+
+1. ✅ **重跑 nightly**：成功（EXIT=0），collect 31→73 文件、inserted 1→**205**、
+   shadowRecall.candidates 1→**20**、agentMemory.projectless 237→**0**、
+   overBy 105989→**0**。
+2. ✅ **补 963 个归档会话**：episode 1650 → **5862**（+4212），1399 个唯一 session。
+   过程中连踩两个 collector 缺陷（见 §1.4）。
+3. ✅ **46 条 candidate 重新过闸门**：`scripts/reaudit-active.mjs` 重审 active 集合
+   → 33 条 active 里 **3 条降级为 candidate**（2 条 env_fact 的"验证"全是更早的
+   观察 + 1 条 insight 的 5 条 ref 其实来自同一 session 的 5 个 turn）。
+   降级用 `status='candidate'` + `retired_reason` 记原因，**未删除**；再跑幂等。
+4. ✅ **研究循环 0 产出**：查出两个原因并修复（见 §1.5）。
+
+#### §1.4 collector 的两个回填缺陷（补充记录）
+
+- **P1-3 第一版用 checkpoint 水位线当判据 → 回填卡死**：轮 0 inserted 523，
+  轮 1-7 全是 0。因为水位线只对"单调递增的新文件流"有效——回填按 mtime 升序
+  处理旧文件，不会让 `MAX(last_time)` 前进，那些文件永远被判为 stale。
+  （第一版还先踩了降序排序，导致卡在最新文件上。）
+- **正确做法是显式登记已采集文件路径**（新表 `collected_file`）——
+  这纠正了"幂等性 100% 靠 episode_id 去重硬扛"的说法：
+  **episode_id 去重是结果，路径登记才是判据。**
+
+#### §1.5 研究循环 0 产出的两个原因
+
+1. **证据格式不匹配**：研究者提示词要求引用 `"sessionId:seq"`，但工具实际输出
+   `[session-xxx#t69]`（episode_id 格式）。模型按提示词找不到匹配 → 无法引用
+   → 只能 NOTHING。research_trail 里能看到 `hits: 6` 的搜索结果，下一轮就 NOTHING。
+   **只改研究者提示词**；观测器的三处不改——观测器用 `sessionId:seq`
+   （`parse.mjs` 的 `EVIDENCE_RE` 只接受这个格式，改了会导致引用全被丢弃）。
+   实测 158 条 `session:seq` 引用全部能解析到真实 session。
+2. **topic 种子绕过 respectHistory**：`selectSeeds` 有"14 天内研究过的不再选"
+   的检查，但 topic 走 `proposeTopicGroups → buildTopicSeed` 这条路，没有那个检查。
+   实测 `model_topic_1` 被研究 **23 次**，每次 NOTHING——预算全花在重复确认同一件事上。
+   修法：nightly 跳过最近研究过的 topic 种子（冷却期可配）。
+
 ## 2. A 体系：从复刻到通用，再到取代 evolve
 
 ### 2.1 当前三方现状（实测）
@@ -372,7 +408,7 @@ compaction 只清掉 39 条，因为保留比 0.16 的近期尾部原样保留�
 | **P3** | 会话治理步骤 2–4：checkpoint + 交接（CI 专属） | 切会话后新会话含 checkpoint；连续 3 次交接目标不漂移 | 配置开关关 | P1 | 🟡 CI 侧完成（`fb4a99b` `e57a6ca`）：checkpoint + transcript 有界化；桥侧交接待 Hermes |
 | **P4** | B04 blocked 自动复评 + B05 状态校验 | blocked 目标在资源补上后自动恢复 | git revert | P2, P3 | ✅ `36cbd43`（B04/B05 已做；P3 依赖未满足，暂未接入端到端） |
 | **P5** | CI 接入 DSH runtime（工具面换成 DSH 真工具） | CI 能用 bash/web/subagent | git revert | P3 | ⬜ 待做 |
-| **P6** | A-2：dsh-learning 注入通道 A/B（隔离 profile） | 重复无效探索率下降 | 不上生产即回滚 | P0'', P2 | ⬜ 待做 |
+| **P6** | A-2：dsh-learning 注入通道 A/B（隔离 profile） | 重复无效探索率下降 | 不上生产即回滚 | P0'', P2 | 🟡 前提已就绪（闸门修好+active 重审+归档回填+研究循环修复）；A/B 本身待做 |
 | **P7** | A-3：方法论产出破局 | ≥1 条 methodology active 且被另一项目用上 | git revert | P6 | ⬜ 待做 |
 | **P8** | dsh-learning 接管 evolve 记忆职责（分 profile 切） | 无重复注入；可回滚到 evolve | 切回 | P7 | ⬜ 待做 |
 
