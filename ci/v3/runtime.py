@@ -223,6 +223,9 @@ class Runtime:
                              "evidence": evidence,
                              "tool_calls": res.tool_calls},
                     tags=[self.project, "research"])
+                # 记录"这条研究是带着哪些认知做出来的"——自证链条判定的前提。
+                # 没有这张表，learn 层无法分辨"这条候选是自己证明自己"。
+                self.cog.record_episode_inputs(res.episode_id, ws.injected_nodes)
                 self.builder.mark_used(ws, used_by=f"task:{task_id}",
                                        outcome="concluded" if res.ok else "failed")
                 break

@@ -1,28 +1,21 @@
 env: prod
 data_root: /var/lib/ci-data
 timezone: Asia/Shanghai
+
 models:
+  # 只走订阅（Token-Plan）。任何按量端点（dashscope.aliyuncs.com + DASHSCOPE_API_KEY）
+  # 都不许出现在这里 —— ci/config.py 的 subscription_only 会拒绝加载。
+  subscription_only: true
   targets:
-  - name: bailian-deepseek-pro
-    provider: bailian
-    base_url: https://dashscope.aliyuncs.com/compatible-mode/v1
+  - name: tokenplan-deepseek-pro
+    provider: bailian-tokenplan
+    base_url: https://token-plan.cn-beijing.maas.aliyuncs.com/compatible-mode/v1
     model: deepseek-v4-pro
-    api_key_env: DASHSCOPE_API_KEY
+    api_key_env: TOKENPLAN_API_KEY
     context_window: 131072
     max_tokens: 8192
     timeout_s: 300
     supports_tools: true
-  - name: bailian-deepseek-flash
-    provider: bailian
-    base_url: https://dashscope.aliyuncs.com/compatible-mode/v1
-    model: deepseek-v4.1-flash
-    api_key_env: DASHSCOPE_API_KEY
-    context_window: 131072
-    max_tokens: 8192
-    timeout_s: 240
-    supports_tools: true
-    extra_body:
-      enable_thinking: false
   - name: tokenplan-deepseek-flash
     provider: bailian-tokenplan
     base_url: https://token-plan.cn-beijing.maas.aliyuncs.com/compatible-mode/v1

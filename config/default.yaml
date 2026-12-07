@@ -3,32 +3,24 @@ data_root: ~/ci-data
 timezone: Asia/Shanghai
 
 models:
-  # 主路由 + 分层 fallback。切层必须留痕（见 ci/llm/router.py 与审计日志）。
+  # 只走订阅（Token-Plan）。任何按量端点（dashscope.aliyuncs.com + DASHSCOPE_API_KEY）
+  # 都不许出现在这里 —— ci/config.py 的 subscription_only 会拒绝加载。
+  # 切层必须留痕（见 ci/llm/router.py 与审计日志）；跨档只在订阅配额池内换模型，
+  # 订阅侧限流时宁可等/失败，也不回落按量。
+  subscription_only: true
   targets:
-    - name: bailian-deepseek-pro
-      provider: bailian
-      base_url: https://dashscope.aliyuncs.com/compatible-mode/v1
+    # L1：主力
+    - name: tokenplan-deepseek-pro
+      provider: bailian-tokenplan
+      base_url: https://token-plan.cn-beijing.maas.aliyuncs.com/compatible-mode/v1
       model: deepseek-v4-pro
-      api_key_env: DASHSCOPE_API_KEY
+      api_key_env: TOKENPLAN_API_KEY
       context_window: 131072
       max_tokens: 8192
       timeout_s: 300
       supports_tools: true
 
-    # L1：同平台、同厂商系列，换模型但不换故障域
-    - name: bailian-deepseek-flash
-      provider: bailian
-      base_url: https://dashscope.aliyuncs.com/compatible-mode/v1
-      model: deepseek-v4.1-flash
-      api_key_env: DASHSCOPE_API_KEY
-      context_window: 131072
-      max_tokens: 8192
-      timeout_s: 240
-      supports_tools: true
-      extra_body:
-        enable_thinking: false
-
-    # L2：独立配额池（订阅端点），用于平台级故障时保命
+    # L2：同配额池换模型 —— 应对单模型故障
     - name: tokenplan-deepseek-flash
       provider: bailian-tokenplan
       base_url: https://token-plan.cn-beijing.maas.aliyuncs.com/compatible-mode/v1

@@ -37,10 +37,12 @@ class WorkingSet:
     sections: dict[str, dict] = field(default_factory=dict)
     used_tokens: int = 0
     recall_log_id: str = ""
+    injected_nodes: list[str] = field(default_factory=list)
 
     def as_dict(self) -> dict:
         return {"used_tokens": self.used_tokens, "sections": self.sections,
-                "recall_log_id": self.recall_log_id, "chars": len(self.text)}
+                "recall_log_id": self.recall_log_id, "chars": len(self.text),
+                "injected_nodes": list(self.injected_nodes)}
 
 
 class WorkingSetBuilder:
@@ -90,7 +92,8 @@ class WorkingSetBuilder:
         text = "\n\n".join(parts)
         return WorkingSet(text=text, sections=sections,
                           used_tokens=estimate_tokens(text),
-                          recall_log_id=recall["log_id"])
+                          recall_log_id=recall["log_id"],
+                          injected_nodes=list(recall.get("injected_nodes", [])))
 
     def mark_used(self, ws: WorkingSet, *, used_by: str, outcome: str = "") -> None:
         """把这个工作集标记为"被某次决策实际引用"——与"被注入"分开统计。"""

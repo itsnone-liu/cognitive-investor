@@ -49,6 +49,33 @@ class BudgetedRouter:
         prompt = sum(int(getattr(r, "prompt_tokens", 0) or 0) for r in records)
         completion_tokens = sum(int(getattr(r, "completion_tokens", 0) or 0) for r in records)
         model = getattr(completion, "model", "") or (getattr(records[-1], "target", "") if records else "")
-        self.gateway.settle(res, input_tokens=prompt, output_tokens=completion_tokens,
-                            model=str(model), note=f"fallbacks={max(0, len(records) - 1)}")
+        note = f"fallbacks={max(0, len(records) - 1)}"
+        # 逐次判定 usage 是否缺失（2026-12-07 修 §6 审计项）：
+        # 旧实现把每层 usage 求和后按 settled 记账——fallback 中超时/网络失败的那层
+        # 供应商没给 usage，它的真实消耗被当成 0 抹掉了。这与 budget.py 的
+        # "宁可高估，不许漏记"直接矛盾。现在有缺失就走 settle_partial，
+        # 标 unknown 并按保守上界计入。
+        missing = sum(1 for r in records if _usage_missing(r))
+        if missing:
+            self.gateway.settle_partial(
+                res, known_input=prompt, known_output=completion_tokens,
+                unknown_count=missing, model=str(model),
+                note=note + f"；{missing} 次调用 usage 缺失")
+        else:
+            self.gateway.settle(res, input_tokens=prompt, output_tokens=completion_tokens,
+                                model=str(model), note=note)
         return completion, records
+
+
+def _usage_missing(rec: Any) -> bool:
+    """这一层调用有没有拿到 usage。
+
+    router 记录失败层时 prompt_tokens/completion_tokens 都是 0，且 `ok=False`。
+    成功但供应商没返回 usage 时也是 0/0。所以判据是"失败 或 token 全 0"。
+    """
+    ok = bool(getattr(rec, "ok", True))
+    p = int(getattr(rec, "prompt_tokens", 0) or 0)
+    c = int(getattr(rec, "completion_tokens", 0) or 0)
+    if not ok:
+        return True
+    return p <= 0 and c <= 0

@@ -61,6 +61,8 @@ class LearningReport:
     insufficient: int = 0
     nothing: int = 0
     failed: int = 0
+    promoted: int = 0
+    self_referential: int = 0
     node_ids: list[str] = field(default_factory=list)
     problems: list[str] = field(default_factory=list)
     tokens: int = 0
@@ -69,15 +71,50 @@ class LearningReport:
     def as_dict(self) -> dict:
         return {"seeds": self.seeds, "learned": self.learned, "insufficient": self.insufficient,
                 "nothing": self.nothing, "failed": self.failed,
+                "promoted": self.promoted, "self_referential": self.self_referential,
                 "node_ids": self.node_ids, "problems": self.problems, "tokens": self.tokens}
 
 
 # ---------------------------------------------------------------- 选种子
 def select_seeds(store: CognitionStore, *, limit: int = 6) -> list[Seed]:
-    """按"最可能产出认知"的顺序取种子；同一类不重复占满。"""
+    """按"最可能产出认知"的顺序取种子；同一类不重复占满。
+
+    2026-12-07 修 A05：原来 `covered` 直接取 `nodes.derived_from` 整串，
+    而该字段存的是逗号拼接的多 ID（"ep1,ep2"），于是 `ep["id"] not in covered`
+    永远成立 → 已经被消化过的种子会被反复选中，抽象层无限重复。
+    现在改成逐 ID 展开。
+    """
     seeds: list[Seed] = []
-    covered = {r["derived_from"] for r in store._conn.execute(  # noqa: SLF001
-        "SELECT derived_from FROM nodes WHERE derived_from IS NOT NULL") if r["derived_from"]}
+    covered: set[str] = set()
+    for row in store._conn.execute(  # noqa: SLF001
+            "SELECT derived_from FROM nodes WHERE derived_from IS NOT NULL"):
+        if not row["derived_from"]:
+            continue
+        for part in str(row["derived_from"]).split(","):
+            part = part.strip()
+            if part:
+                covered.add(part)
+
+    # 0) 自主研究的产出（A02）：这是系统里唯一"自己发现问题、自己查数据"的产物，
+    #    也是最有价值的学习素材。但原来 select_seeds 完全不看 kind=research，
+    #    导致主动性循环的产出 100% 不回流学习——最贵的那部分被丢掉了。
+    #    按主题聚类：同一 objective 的多次研究放在一起，才能形成"跨轮证据组"，
+    #    也才能满足晋升所需的证据跨度与跨轮要求。单条研究永远凑不够跨度。
+    research_groups: dict[str, list[dict]] = {}
+    for ep in store.episodes(kind="research", limit=200):
+        if ep["id"] in covered:
+            continue
+        topic = _research_topic(ep)
+        research_groups.setdefault(topic, []).append(ep)
+    for topic, eps in sorted(research_groups.items(),
+                             key=lambda kv: (-len(kv[1]), kv[1][0]["at"])):
+        eps = sorted(eps, key=lambda e: e["at"] or "")
+        seeds.append(Seed("research_result",
+                          f"关于「{topic}」的多次自主研究：检查结论是否成立、有无反例",
+                          [e["id"] for e in eps],
+                          [e["summary"] for e in eps]))
+        if len(seeds) >= max(2, limit // 3):
+            break
 
     # 1) 被推翻的预测：最直接的"哪个理解错了"
     for ep in store.episodes(kind="prediction", limit=200):
@@ -114,6 +151,96 @@ def select_seeds(store: CognitionStore, *, limit: int = 6) -> list[Seed]:
         if len(seeds) >= limit:
             break
     return seeds[:limit]
+
+
+def _research_topic(ep: dict) -> str:
+    """从 research episode 提取主题（用于把多次研究聚成一组）。
+
+    runtime 写的 summary 形如 `[研究 <objective 前40字>] <结论>`。
+    payload 里的 task_id / goal_id 是任务维度不是主题维度，所以用 summary。
+    """
+    summary = str(ep.get("summary") or "")
+    if summary.startswith("[研究 "):
+        end = summary.find("]")
+        if end > 0:
+            return summary[5:end].strip()
+    return summary[:40].strip() or "未命名研究"
+
+
+# ---------------------------------------------------------------- 晋升判定
+def _assess_span(store: CognitionStore, span: list[str], promote_span: int) -> dict:
+    """判断这组证据够不够把候选升成 active。
+
+    三个判据（任一不过就留在 candidate）：
+
+    1. **条数**：证据条数 ≥ promote_span。
+    2. **跨轮**：至少一条证据来自更早的轮次——严格早于本组最新证据的时间。
+       同轮产生的多条经历不算"事后验证"。这条照搬 dsh-learning 的做法
+       （docs/07 §3「循环验证」：验证必须严格晚于来源 episode 结束时间）。
+    3. **非自证**：这组证据不能只由"自己产出的 episode"支撑。
+       A 注入认知 → 模型带认知研究 → episode 回流 A → 再抽象成更高层认知，
+       这个环闭合后 A 会把自己的输出当独立证据。判定方式：看这组 episode
+       各自依赖了哪些认知节点（episode_inputs），如果这些认知节点本身就是
+       从这组 episode 派生出来的，就是自证。
+    """
+    notes: list[str] = []
+    episodes = [e for e in span if e]
+    unique = list(dict.fromkeys(episodes))
+
+    # 1) 条数
+    enough = len(unique) >= promote_span
+    if not enough:
+        notes.append(f"证据条数 {len(unique)} < {promote_span}")
+
+    # 2) 跨轮
+    times = store.episode_times(unique)
+    stamps = sorted(t for t in times.values() if t)
+    cross_round = False
+    if len(stamps) >= 2:
+        # 最新一条之外，至少还有一条严格更早的
+        cross_round = stamps[0] < stamps[-1]
+    if not cross_round:
+        notes.append("证据都在同一轮，没有事后验证")
+
+    # 3) 自证链条（可达的判定）
+    #
+    #    "硬自证环"（节点的祖先就是本组证据本身）在 CI 里结构上不可达——
+    #    因为 covered 机制保证已被消化的 episode 不会再被选为种子。所以这里
+    #    判的是**同题自证**：本组证据是同一个 objective 的第 N 次研究，而这条
+    #    研究"知情于"一条同题的旧研究。
+    #
+    #    这不是空想：A 注入认知 → 模型带认知做同一题的研究 → 研究回流 A →
+    #    下次再研究同一题时带着上次的结论 → 每轮都显得"有进展"，
+    #    但证据始终来自自己。
+    self_ref = False
+    if len(unique) >= 2:
+        topics = {_research_topic(e) for e in store.episodes_by_ids(unique)}
+        inputs = store.episode_input_map(unique)
+        for ep_id, node_ids in inputs.items():
+            for nid in node_ids:
+                anc = store.node_ancestor_episodes(nid)
+                for anc_ep in anc:
+                    if anc_ep in unique:
+                        continue                      # 同组内互引不算自证
+                    anc_eps = store.episodes_by_ids([anc_ep])
+                    if not anc_eps:
+                        continue
+                    if _research_topic(anc_eps[0]) in topics:
+                        self_ref = True
+                        notes.append(
+                            f"同题自证：episode {ep_id} 依赖的认知 {nid} "
+                            f"派生自已消化的同题研究 {anc_ep}")
+                        break
+                if self_ref:
+                    break
+            if self_ref:
+                break
+
+    return {"promotable": bool(enough and cross_round and not self_ref),
+            "self_referential": self_ref,
+            "cross_round": cross_round,
+            "span_count": len(unique),
+            "notes": notes}
 
 
 # ---------------------------------------------------------------- 抽象
@@ -183,7 +310,16 @@ def learn(store: CognitionStore, llm: LLM, *, limit: int = 6,
             continue
 
         span = seed.episode_ids
-        status = "active" if len(span) >= promote_span else "candidate"
+        # 晋升判定（2026-12-07 修 A01 的后半段 + 自证链条）：
+        # 原来只看"证据条数 ≥ promote_span"。这不够——同一轮里产生的一组经历
+        # 很容易凑够条数，于是候选立刻 active，既没有事后验证，也可能自证。
+        # 现在要求两条同时成立：
+        #   (a) 跨轮：有至少一条证据来自**更早的轮次**（严格早于最新证据的时间）；
+        #   (b) 非自证：不是只靠"自己产出的 episode"支撑的。
+        # (a) 的判定照搬 dsh-learning 的做法（docs/07 §3「循环验证」）：
+        #     验证必须严格晚于来源 episode 结束时间。
+        verdict = _assess_span(store, span, promote_span)
+        status = "active" if verdict["promotable"] else "candidate"
         nid = store.add_node(
             kind=(data.get("kind") or "observation"),
             title=(data.get("title") or claim[:18]),
@@ -191,7 +327,12 @@ def learn(store: CognitionStore, llm: LLM, *, limit: int = 6,
             action_implication=(data.get("action_implication") or ""),
             derived_from=",".join(span),
             confidence=float(data.get("confidence") or 0.5),
-            status=status)
+            status=status,
+            self_referential=verdict["self_referential"])
+        rep.promoted += 1 if status == "active" else 0
+        rep.self_referential += 1 if verdict["self_referential"] else 0
+        if verdict["notes"]:
+            rep.notes.extend(verdict["notes"])
         for q in (data.get("evidence_quotes") or [])[:3]:
             if isinstance(q, str) and q.strip():
                 store.add_evidence(quote=q.strip(), node_id=nid, episode_id=span[0])

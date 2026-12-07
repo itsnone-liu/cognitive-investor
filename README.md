@@ -39,14 +39,20 @@
 
 ## 模型路由
 
-三层，切层全量留痕（`/var/lib/ci-data/audit/llm-*.jsonl`）：
+**只走订阅（Token-Plan），禁止按量计费**（用户 2026-12-07 定：不能按量计费，必须走订阅，只配订阅）。
+两档都在订阅配额池内，切层全量留痕（`/var/lib/ci-data/audit/llm-*.jsonl`）：
 
-1. `bailian-deepseek-pro`（达摩院/百炼按量，主）
-2. `bailian-deepseek-flash`（同平台换模型 —— 应对单模型故障）
-3. `tokenplan-deepseek-flash`（独立配额池 —— 应对平台级故障）
+1. `tokenplan-deepseek-pro`（`deepseek-v4-pro`，主）
+2. `tokenplan-deepseek-flash`（`deepseek-v4.1-flash` —— 同一配额池换模型，应对单模型故障）
 
 切层规则：网络/5xx 原地重试→切层；429 尊重 retry-after；鉴权/额度立即切层并告警；
 参数错误默认不切层（避免掩盖我方 bug），除非是模型能力/模型不存在。
+**订阅侧限流时宁可等待或失败，也不回落按量端点**——跨档只在订阅池内换模型。
+
+这条是结构性的，不是靠自觉：`models.subscription_only: true` + `ci/config.py:_assert_subscription_only`
+会在加载时拒绝任何非 `token-plan.cn-beijing.maas.aliyuncs.com` 端点（配置错即起不来，
+见 `tests/test_config_subscription.py`）。原因：按量端点一旦进路由，日常调用会静默记账，
+发现时已经烧掉了。
 
 **切层会改变"权重不变"的条件**——因此每次切层都记录原因，异模型产生的新解释需在主模型
 恢复后复核，评价时单独统计。

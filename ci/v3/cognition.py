@@ -59,6 +59,14 @@ CREATE TABLE IF NOT EXISTS evidence(
   id TEXT PRIMARY KEY, node_id TEXT, episode_id TEXT, quote TEXT,
   as_of TEXT, created_at TEXT NOT NULL);
 
+-- 自证链条标记（2026-12-07，A02 修复的前置条件）：
+-- 当 A 注入认知 → 模型带认知做研究 → research episode 回流 A → 再抽象成更高层认知，
+-- 这个环一旦闭合，A 会把自己说过的话当独立证据加固自己，且每轮都显得"有进展"。
+-- 记录"这条 episode 是带着哪些认知做出来的"，才能识别自证链条。
+CREATE TABLE IF NOT EXISTS episode_inputs(
+  episode_id TEXT NOT NULL, node_id TEXT NOT NULL,
+  PRIMARY KEY(episode_id, node_id));
+
 CREATE TABLE IF NOT EXISTS problems(
   id TEXT PRIMARY KEY, question TEXT NOT NULL, contradiction TEXT,
   state TEXT NOT NULL DEFAULT 'open', related_nodes TEXT,
@@ -123,6 +131,17 @@ class CognitionStore:
         self._conn.row_factory = sqlite3.Row
         self._conn.executescript(SCHEMA)
         self._conn.commit()
+        self._migrate()
+
+    # ---------------- schema migration ----------------
+    def _migrate(self) -> None:
+        """向后兼容的列补齐。SCHEMA 用 CREATE TABLE IF NOT EXISTS，
+        老库不会自动拿到新列，所以这里补。"""
+        cols = {r["name"] for r in self._conn.execute("PRAGMA table_info(nodes)")}
+        if "self_referential" not in cols:
+            self._conn.execute(
+                "ALTER TABLE nodes ADD COLUMN self_referential INTEGER NOT NULL DEFAULT 0")
+            self._conn.commit()
 
     # ---------------- episodes ----------------
     def add_episode(self, *, source: str, kind: str, summary: str, at: str = "",
@@ -162,16 +181,17 @@ class CognitionStore:
     def add_node(self, *, kind: str, title: str, claim: str, boundary: str = "",
                  counterexamples: str = "", action_implication: str = "",
                  parent_id: str = "", derived_from: str = "", confidence: float = 0.5,
-                 status: str = "active") -> str:
+                 status: str = "active", self_referential: bool = False) -> str:
         nid = f"nd_{uuid.uuid4().hex[:12]}"
         now = _now()
         with self._conn:
             self._conn.execute(
                 "INSERT INTO nodes(id,kind,title,claim,boundary,counterexamples,"
                 "action_implication,status,confidence,revision,parent_id,derived_from,"
-                "created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,1,?,?,?,?)",
+                "created_at,updated_at,self_referential) VALUES(?,?,?,?,?,?,?,?,?,1,?,?,?,?,?)",
                 (nid, kind, title, claim, boundary, counterexamples, action_implication,
-                 status, confidence, parent_id, derived_from, now, now))
+                 status, confidence, parent_id, derived_from, now, now,
+                 1 if self_referential else 0))
             self._conn.execute(
                 "INSERT INTO node_fts(rowid,title,claim,boundary,counterexamples)"
                 " SELECT rowid,title,claim,boundary,counterexamples FROM nodes WHERE id=?", (nid,))
@@ -193,7 +213,7 @@ class CognitionStore:
             self._conn.execute(
                 "INSERT INTO nodes(id,kind,title,claim,boundary,counterexamples,"
                 "action_implication,status,confidence,revision,parent_id,derived_from,"
-                "created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                "created_at,updated_at,self_referential) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                 (nid, old["kind"], old["title"],
                  claim if claim is not None else old["claim"],
                  boundary if boundary is not None else old["boundary"],
@@ -201,7 +221,8 @@ class CognitionStore:
                  action_implication if action_implication is not None
                  else old["action_implication"],
                  "active", confidence if confidence is not None else old["confidence"],
-                 int(old["revision"]) + 1, old["parent_id"], node_id, now, now))
+                 int(old["revision"]) + 1, old["parent_id"], node_id, now, now,
+                 int(old["self_referential"]) if "self_referential" in old.keys() else 0))
             self._conn.execute(
                 "INSERT INTO node_fts(rowid,title,claim,boundary,counterexamples)"
                 " SELECT rowid,title,claim,boundary,counterexamples FROM nodes WHERE id=?", (nid,))
@@ -226,6 +247,135 @@ class CognitionStore:
             self._conn.execute(
                 "INSERT OR IGNORE INTO edges(src,dst,relation,note,created_at) VALUES(?,?,?,?,?)",
                 (src, dst, relation, note, _now()))
+
+    # ---------------- 自证链条 ----------------
+    def record_episode_inputs(self, episode_id: str, node_ids: Iterable[str]) -> None:
+        """记录"这条 episode 是带着哪些认知做出来的"。
+
+        这是识别自证链条的前提：A 注入认知 → 模型带认知研究 → episode 回流 A →
+        再抽象成更高层认知。环一旦闭合，A 会把自己的输出当独立证据。
+        没有这张表就无法判定"这条候选是自己证明自己"。
+        """
+        ids = [str(x) for x in node_ids if x]
+        if not ids:
+            return
+        with self._conn:
+            self._conn.executemany(
+                "INSERT OR IGNORE INTO episode_inputs(episode_id,node_id) VALUES(?,?)",
+                [(episode_id, nid) for nid in ids])
+
+    def episode_inputs(self, episode_id: str) -> list[str]:
+        """这条 episode 用到的认知节点 id 列表。"""
+        return [r["node_id"] for r in self._conn.execute(
+            "SELECT node_id FROM episode_inputs WHERE episode_id=? ORDER BY node_id",
+            (episode_id,))]
+
+    def episode_input_map(self, episode_ids: Iterable[str]) -> dict[str, list[str]]:
+        """批量取多条 episode 的输入节点，避免逐条查。"""
+        ids = [str(x) for x in episode_ids if x]
+        if not ids:
+            return {}
+        out: dict[str, list[str]] = {eid: [] for eid in ids}
+        marks = ",".join("?" * len(ids))
+        for r in self._conn.execute(
+                f"SELECT episode_id,node_id FROM episode_inputs WHERE episode_id IN ({marks})",
+                ids):
+            out.setdefault(r["episode_id"], []).append(r["node_id"])
+        return out
+
+    def derived_from_ids(self, node_ids: Iterable[str]) -> dict[str, list[str]]:
+        """给定候选节点，返回每个节点实际依赖的 episode id 列表。
+
+        `nodes.derived_from` 存的是逗号拼接的多 ID，读的时候必须逐 ID 拆开——
+        直接按整串比较会永远匹配不上单条 episode（A05 的根因）。
+        """
+        out: dict[str, list[str]] = {}
+        for nid in node_ids:
+            row = self._conn.execute(
+                "SELECT derived_from FROM nodes WHERE id=?", (nid,)).fetchone()
+            if not row or not row["derived_from"]:
+                out[nid] = []
+                continue
+            parts = [p.strip() for p in str(row["derived_from"]).split(",") if p.strip()]
+            out[nid] = parts
+        return out
+
+    def episode_times(self, episode_ids: Iterable[str]) -> dict[str, str]:
+        """批量取 episode 的 at 时间（跨轮验证要靠它判断先后）。"""
+        ids = [str(x) for x in episode_ids if x]
+        if not ids:
+            return {}
+        marks = ",".join("?" * len(ids))
+        return {r["id"]: (r["at"] or "") for r in self._conn.execute(
+            f"SELECT id,at FROM episodes WHERE id IN ({marks})", ids)}
+
+    def nodes_derived_from_any(self, episode_ids: Iterable[str]) -> list[str]:
+        """返回派生自这些 episode 中任意一条的节点 id。
+
+        自证链条判定用。`derived_from` 存的是逗号拼接串，所以必须逐条匹配
+        （等值比较永远匹配不上多 ID 的情况）。
+        """
+        ids = [str(x) for x in episode_ids if x]
+        if not ids:
+            return []
+        out: list[str] = []
+        for eid in ids:
+            for r in self._conn.execute(
+                    "SELECT id FROM nodes WHERE derived_from IS NOT NULL"
+                    " AND (derived_from=? OR derived_from LIKE ? OR derived_from LIKE ?"
+                    " OR derived_from LIKE ?)",
+                    (eid, f"{eid},%", f"%,{eid}", f"%,{eid},%")):
+                if r["id"] not in out:
+                    out.append(r["id"])
+        return out
+
+    def node_ancestor_episodes(self, node_id: str, *, depth: int = 6) -> list[str]:
+        """返回这个认知节点的祖先 episode id 列表。
+
+        `derived_from` 存的是逗号拼接串，内容可能是：
+        - episode id（`ep_...`）—— 节点从这些经历抽象而来；
+        - 节点 id（`nd_...`）—— 修订产生的新节点把旧节点 id 记在这里
+          （见 `revise_node`），需要继续往上走。
+
+        自证链条判定用：某个认知节点"知情"于一条经历，而这条经历的祖先经历
+        与待晋升的证据组同题 → 这组证据在自我印证。
+        """
+        seen_nodes: set[str] = set()
+        out: list[str] = []
+        frontier = [node_id]
+        for _ in range(max(0, depth)):
+            nxt: list[str] = []
+            for nid in frontier:
+                if nid in seen_nodes:
+                    continue
+                seen_nodes.add(nid)
+                row = self._conn.execute(
+                    "SELECT derived_from FROM nodes WHERE id=?", (nid,)).fetchone()
+                if not row or not row["derived_from"]:
+                    continue
+                for part in str(row["derived_from"]).split(","):
+                    part = part.strip()
+                    if not part:
+                        continue
+                    if part.startswith("ep_"):
+                        if part not in out:
+                            out.append(part)
+                    elif part.startswith("nd_"):
+                        nxt.append(part)
+            if not nxt:
+                break
+            frontier = nxt
+        return out
+
+    def episodes_by_ids(self, episode_ids: Iterable[str]) -> list[dict]:
+        """按 id 批量取 episode（保持传入顺序）。"""
+        ids = [str(x) for x in episode_ids if x]
+        if not ids:
+            return []
+        marks = ",".join("?" * len(ids))
+        rows = {r["id"]: dict(r) for r in self._conn.execute(
+            f"SELECT * FROM episodes WHERE id IN ({marks})", ids)}
+        return [rows[i] for i in ids if i in rows]
 
     def node(self, node_id: str) -> dict | None:
         r = self._conn.execute("SELECT * FROM nodes WHERE id=?", (node_id,)).fetchone()
@@ -418,8 +568,11 @@ class CognitionStore:
                              for h in node_hits + ep_hits][:20], ensure_ascii=False),
                  json.dumps([p["id"] for p in picked], ensure_ascii=False),
                  "", "", budget, used))
+        # 注入的认知节点 id：自证链条判定要用（"这条经历是带着哪些认知做出来的"）
+        injected_nodes = [p["id"] for p in picked if p.get("kind") == "node"]
         return {"query": query, "items": picked, "used_tokens": used,
                 "budget_tokens": budget, "log_id": log_id,
+                "injected_nodes": injected_nodes,
                 "dropped": dropped, "truncated": dropped > 0}
 
     def mark_used(self, log_id: str, *, used_by: str = "", outcome: str = "") -> None:

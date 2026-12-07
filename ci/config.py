@@ -106,6 +106,24 @@ class AppConfig:
         return self.data_root / "cognition"
 
 
+SUBSCRIPTION_HOST = "token-plan.cn-beijing.maas.aliyuncs.com"
+"""唯一允许的模型端点（Token-Plan 订阅）。按量端点一律不许出现，见 _assert_subscription_only。"""
+
+
+def _assert_subscription_only(targets: list[ModelTarget], cfg_path: Path) -> None:
+    """结构性禁按量计费：配置里只要出现一个非订阅端点，直接拒绝加载。
+
+    为什么是硬失败而不是告警：按量端点一旦进路由，日常调用会静默把账记到按量余额上，
+    等到发现时已经烧掉了——「静默」才是真正的风险，所以宁可起不来。
+    """
+    offenders = [f"{t.name} -> {t.base_url}" for t in targets if SUBSCRIPTION_HOST not in t.base_url]
+    if offenders:
+        raise ValueError(
+            f"{cfg_path} 配置了非订阅（按量）端点，但 models.subscription_only=true；"
+            f"只允许 {SUBSCRIPTION_HOST}。违规档位：{offenders}"
+        )
+
+
 def load(path: str | Path | None = None) -> AppConfig:
     cfg_path = Path(path) if path else Path(os.environ.get("CI_CONFIG", ROOT / "config" / "default.yaml"))
     with open(cfg_path, "r", encoding="utf-8") as fh:
@@ -114,6 +132,8 @@ def load(path: str | Path | None = None) -> AppConfig:
     base = Path(raw.get("data_root", "~/ci-data"))
 
     targets = [ModelTarget(**t).resolve() for t in raw["models"]["targets"]]
+    if raw["models"].get("subscription_only"):
+        _assert_subscription_only(targets, cfg_path)
     router_raw = raw.get("router", {})
     router = RouterConfig(
         targets=targets,

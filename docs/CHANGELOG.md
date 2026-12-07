@@ -2,6 +2,74 @@
 
 改实验条件（模型、费率、仓位上限、判定规则、数据目录）必须在这里留痕，否则历史不可比。
 
+## 2026-12-07 A 学习闭环修复（第一份方案 §8.2 / 第二份审阅 A02·A05·§6）
+
+这不是实验条件变更，是**缺陷修复**；但它改变了"认知节点何时从 candidate 升 active"，
+因而历史候选不可与修复后的直接比较，故留痕。
+
+### 修了什么
+
+| 编号 | 症状（根因） | 修法 |
+|---|---|---|
+| **A02** | `runtime.py` 写 `kind="research"`，`learn.select_seeds()` 只取 prediction/reflection/run_error/decision 四类 → **主动性循环 100% 的产出不回流学习**（最贵的那部分被丢掉） | `select_seeds` 新增 research 分支，并**按主题聚类**（同一 objective 的多次研究合成一个证据组） |
+| **A05** | `covered = {r["derived_from"] for r in ...}` 把逗号拼接的多 ID（`"ep1,ep2"`）当整串比 → `ep["id"] not in covered` 恒真 → **已消化的种子被反复选中**，抽象层无限重复 | 逐 ID 展开；另加 `nodes_derived_from_any()` / `node_ancestor_episodes()` 做多 ID 匹配 |
+| **A01 后半** | 晋升只看"证据条数 ≥ promote_span"，同轮凑够条数即 active，既无事后验证也可能自证 | 新增 `_assess_span()`：条数 **且** 跨轮（严格更早轮次的证据）**且** 非同题自证，三条同时成立才升 active |
+| **§6 预算** | `budget.py` docstring 写"宁可高估，不许漏记"，但 `budgeted_router` 把各层 usage 求和后按 `settled` 记账——**fallback 中超时/网络失败那层供应商没给 usage，真实消耗被当 0 抹掉** | 新增 `settle_partial()`：缺 usage 的层按单层预留上界折算，总额标 `unknown`，差额不释放 |
+
+### 新增的两个机制（两份文档都没提，但修好 A02 之后就必须有）
+
+1. **自证链条标记**：`episode_inputs` 表记录"这条 episode 是带着哪些认知做出来的"
+   （`runtime.py` 落 `ws.injected_nodes`）。没有它就无法判定"这条候选是自己证明自己"。
+2. **同题自证判定**：A 注入认知 → 带认知做同题研究 → 研究回流 A → 下次再研究同题
+   带上次结论 → 每轮都显得"有进展"但证据始终来自自己。
+   `nodes.self_referential` 列 + `LearningReport.self_referential` 计数。
+
+**设计修正记录**：最初把"硬自证环"（节点祖先就是本组证据本身）作为判据，
+但**该情形在 CI 里结构上不可达**——`covered` 机制保证已被消化的 episode 不会再被
+选为种子，节点无法再派生自已消化的证据。改为可达的"同题自证"判据，
+并配了对照组测试（跨题依赖不得被误判为自证）。
+
+### 跨轮验证口径
+
+照搬 dsh-learning 的做法（`docs/07` §3「循环验证」）：验证必须严格晚于来源 episode
+结束时间。CI 原来只数条数不数时间，会自证。
+
+### 验证
+
+- 新增 `tests/test_v3_learn_loop.py`（12 条）、`tests/test_v3_budget_partial.py`（7 条）。
+- 全部 v3 测试文件逐个跑（绕开整包 pytest 的 SIGKILL）：**16 个文件全绿**，
+  累计 122 passed。
+- **已知遗留**：`tests/test_v3_runtime.py::test_forced_convergence_on_last_step`
+  在**改动前的原始代码上同样挂起**（已用 `git stash` 对照验证），非本次引入，
+  未修。原因待查。
+
+### 附带修的桥缺陷（不在本仓库，另记）
+
+`/root/dsh-ws/dsh-feishu`：DSH 0.2.1-rc.3 移除了 `Session.events` getter，
+`driver.js` 的 `lastModelOf()` 仍在读它 → resume 时会话**永远不保留上次用的模型**，
+一律落回 `glm-coding/glm-5.3` → GLM 窗口满则又触发 fallback 切 GPT → 桥一重启
+又回 GLM。12-07 一天内循环 3 次，表现为"模型自动切到 GLM 然后会话静默"。
+详见 `/root/dsh-ws/dsh-feishu/docs/DX-2026-12-07-bridge-glm-unexpected-switch.md`。
+
+## 2026-12-07 模型通道：只走订阅，禁按量
+
+- 用户指令："不能按量计费，必须走订阅，只配订阅"。
+- 改动：`config/prod.yaml` 与 `config/default.yaml` 的 `models.targets` 从"按量主力 + 按量次档 +
+  订阅兜底"改为**两档全订阅**：`tokenplan-deepseek-pro`(deepseek-v4-pro) 主、
+  `tokenplan-deepseek-flash`(deepseek-v4.1-flash) 次；端点统一
+  `https://token-plan.cn-beijing.maas.aliyuncs.com/compatible-mode/v1`，key 统一 `TOKENPLAN_API_KEY`。
+  按量档（`bailian-*` @ dashscope.aliyuncs.com / `DASHSCOPE_API_KEY`）**整档删除**，不再作兜底。
+- 上一版把按量档留作"429/1308 时的第三档兜底"，该设计作废：订阅侧限流时宁可等待或失败，
+  不回落按量（回落等于偷偷计费，正是要杜绝的）。
+- 结构性保护：新增 `models.subscription_only: true` + `ci/config.py:_assert_subscription_only()`，
+  加载时拒绝任何非订阅端点；回归测试 `tests/test_config_subscription.py`（6 条）。
+- 实测（12-07 16:3x）：订阅端点 `/models` 返回 24 个模型，含 `deepseek-v4-pro`、
+  `deepseek-v4.1-flash`；经 `ModelRouter` 真调用 `deepseek-v4-pro` 返回正常。
+- **注意**：本机 `/root/.hermes/.env` 只有 `TOKENPLAN_API_KEY`，没有 `DASHSCOPE_API_KEY`——
+  旧的按量档其实根本调不通（空 key），这次改动与事实一致。
+- 遗留待定（未改）：主档 `deepseek-v4-pro` 走路由时未带 `enable_thinking: false`，
+  实测一次"只回复两个字"也产生 193 reasoning tokens（7.4s）。是否也关掉思考链，待用户定。
+
 ## 2026-11-02 初始化
 
 - 账户：`alpha`，初始资金 100 万元，单票上限 15%，总仓位上限 80%，滑点 5bp，

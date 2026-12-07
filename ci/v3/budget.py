@@ -152,6 +152,11 @@ class BudgetGateway:
 
         `input_tokens`/`output_tokens` 为 None（供应商没给/超时）时按**预留额**
         全额计入，状态标 `unknown`——宁可高估，不许漏记。
+
+        `usage_partial=True` 表示"部分 usage 已知、部分未知"（例如一次逻辑调用里
+        有一层 fallback 超时没给 usage，其余层正常返回）。这种情况不能当成完整
+        usage 结算：未知的部分按预留额兜底，总额取"已知部分 + 未知部分的保守估计"，
+        状态标 `unknown`。见 `settle_partial`。
         """
         unknown = input_tokens is None or output_tokens is None
         actual = int(res.reserved if unknown else int(input_tokens) + int(output_tokens))
@@ -179,6 +184,53 @@ class BudgetGateway:
                  note or ("usage 缺失，按预留额计入" if unknown else ""), _now()))
         return {"reservation_id": res.id, "status": status, "charged": actual,
                 "released": res.reserved - actual if not unknown else 0}
+
+    def settle_partial(self, res: Reservation, *, known_input: int, known_output: int,
+                       unknown_count: int, provider: str = "", model: str = "",
+                       request_id: str = "", note: str = "") -> dict:
+        """部分 usage 已知、部分未知时的结算（保守高估，不许漏记）。
+
+        一次逻辑调用内部可能 fallback 多次；其中某一层超时/网络失败时**供应商没给
+        usage**。旧实现把每层 usage 求和后按 `settled` 记账——那一层的真实消耗被
+        当成 0 抹掉了。这与本模块 docstring 的"宁可高估，不许漏记"直接矛盾。
+
+        现在：未知层按"该层预留上界"折算。总计 = 已知部分 + 未知部分 × 单层上界，
+        状态标 `unknown`，差额不释放。
+        """
+        unknown_count = max(0, int(unknown_count))
+        known = max(0, int(known_input) + int(known_output))
+        if unknown_count == 0:
+            return self.settle(res, input_tokens=known_input, output_tokens=known_output,
+                               provider=provider, model=model, note=note)
+        # 单层上界：预留额按层数摊（至少 1）
+        per_layer = max(1, res.reserved // max(1, unknown_count + 1))
+        charged = known + per_layer * unknown_count
+        charged = max(charged, known)
+        charged = min(charged, res.reserved) if res.reserved > 0 else charged
+        status = "unknown"
+        with self._lock, self._conn:
+            self._conn.execute("BEGIN IMMEDIATE")
+            row = self._conn.execute(
+                "SELECT status,reserved FROM reservations WHERE id=?", (res.id,)).fetchone()
+            if row is None:
+                self._conn.execute("ROLLBACK")
+                raise ValueError(f"未知预留: {res.id}")
+            if row["status"] != "held":
+                self._conn.execute("ROLLBACK")
+                raise ValueError(f"预留 {res.id} 已结算（{row['status']}），拒绝重复结算")
+            self._conn.execute(
+                "UPDATE reservations SET status=?, spent=?, settled_at=? WHERE id=?",
+                (status, charged, _now(), res.id))
+            self._conn.execute(
+                "INSERT INTO calls(id,reservation_id,day,pool,provider,model,request_id,"
+                "input_tokens,output_tokens,reasoning_tokens,cache_tokens,cost_basis,note,created_at)"
+                " VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                (uuid.uuid4().hex, res.id, res.day, res.pool, provider, model, request_id,
+                 known_input, known_output, 0, 0, "partial",
+                 (note or "") + f"；{unknown_count} 次调用 usage 缺失，按保守上界计入",
+                 _now()))
+        return {"reservation_id": res.id, "status": status, "charged": charged,
+                "released": 0, "unknown_calls": unknown_count}
 
     def void(self, res: Reservation, note: str = "") -> None:
         """取消预留（例如调用前就失败、根本没发出请求）。已发请求不得 void。"""
