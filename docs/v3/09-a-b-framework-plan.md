@@ -204,10 +204,10 @@ goals 6 条 / tasks 5 条   ← 几乎 1:1
 |---|---|---|
 | **B02**（`v3_initiative.py:130` 固定 `goal = active[0]`） | ✅ 已修 `bc76ee2` | 改为按五项可核验信号打分选择 |
 | **"目标→步骤"层** | ✅ 已建 `e918937` | 新增 `ci/v3/decompose.py`；`v3_initiative.py` 改为「选目标 → 分解 → 执行第一步」 |
-| **B04** blocked 后自动复评 | 未修 | **下一个做**——见下，最有价值 |
+| **B04** blocked 后自动复评 | ✅ 已修 `36cbd43` | 不靠时间靠**证据**：卡点能力现在能用了吗 |
 | B01（parent_ids 没传） | 未修 | 后置 |
 | B03 / B06（缩进是活跃父数不是图深度） | 未修 | 后置 |
-| B05（认知引用只验存在、不验状态） | 未修 | **必做**——否则 B 拿 candidate 当 established 用 |
+| B05（认知引用只验存在、不验状态） | ✅ 已修 `36cbd43` | 加 `ref_status` 校验器，默认只允许 active 引用 |
 | B07 | 未修 | 后置 |
 
 **B02 的实现（`ci/v3/goal_selection.py`）**：按五项**可核验的结构化信号**打分——
@@ -239,6 +239,40 @@ goals 6 条 / tasks 5 条   ← 几乎 1:1
 ① `intraday_minutes` 取 20 日 5 分钟 bar → CSV 矩阵
 ② 算尾盘放量倍数 → 20 个数值
 ③ 2×/3×/5× 三档阈值算 spearman → 3×2 表（rho + p 值）
+
+### 3.1b B04 与 B05 的实现（`36cbd43`）
+
+**B04（blocked 自动复评）**——`ci/v3/blocked_review.py`：
+
+**不靠时间，靠证据**。"过了几天就复评"是错的——资源没补，复评只是再撞一次
+同样的墙。复评做的是**对照**：卡点所指的能力，现在能用了吗？
+
+能力映射表 `capability_map: {卡点片段 → 能力名}` **必须由调用方给**——
+卡点是人/模型写的自由文本，没有可靠办法从文本反推能力名
+（`build_capability_map()` 只做候选抽取，结果需人工复核）。
+
+- 能力全部可用 → 恢复 active（记 reason：凭什么恢复）
+- 只解除一部分 → 仍 blocked，但写清"还差什么"（比原卡点更精确）
+- 无法映射 → **不动**（不猜）
+
+恢复只让它**重新进入候选池**，由 B02 按证据决定本轮是否真做它——
+"卡点解除 ≠ 目标可推进"（数据来了才发现假设不成立也是可能的）。
+这保持了"选择依据可核验"的原则。
+
+真实数据验证（`gl_73a7c7d4ab`，1 条 blocked）：
+```
+现状（无批量接口）→ 缺 [intraday_minutes_batch, pmam_history_bulk]
+批量接口上线后      → 只缺 [pmam_history_bulk]
+```
+
+**B05（认知引用要验状态）**——`ref_status` 校验器 + `allowed_ref_statuses`
+（默认只允许 `active`）。`candidate`/`superseded`/`retired` 都拒，
+但**允许引用哪些状态是配置决定的**，不是硬编码。
+
+注意：`candidate` 认知不是废的——它仍在候选池里（learn 层会把它升 active），
+只是不能用来支撑**新目标**。
+
+真实库验证：6 条目标的认知引用状态全是 `['active']`，B05 不会让现有目标失效。
 
 ### 3.2 B04 为什么最有价值
 
@@ -315,7 +349,7 @@ compaction 只清掉 39 条，因为保留比 0.16 的近期尾部原样保留�
 | **P2** | CI 侧 B02（目标选择） | 不再取 active[0]；真实数据选中"尾盘异常放量阈值标定" | git revert | P0 | ✅ `bc76ee2` |
 | **P2'** | CI 侧"目标→步骤"层 | 每目标有可执行步骤；checkpoint 是结构化续跑状态 | git revert | P2 | ✅ `e918937` |
 | **P3** | 会话治理步骤 2–4：checkpoint + 交接（CI 专属） | 切会话后新会话含 checkpoint；连续 3 次交接目标不漂移 | 配置开关关 | P1 | ⬜ 待做 |
-| **P4** | B04 blocked 自动复评 + B05 状态校验 | blocked 目标在资源补上后自动恢复 | git revert | P2, P3 | ⬜ 待做 |
+| **P4** | B04 blocked 自动复评 + B05 状态校验 | blocked 目标在资源补上后自动恢复 | git revert | P2, P3 | ✅ `36cbd43`（B04/B05 已做；P3 依赖未满足，暂未接入端到端） |
 | **P5** | CI 接入 DSH runtime（工具面换成 DSH 真工具） | CI 能用 bash/web/subagent | git revert | P3 | ⬜ 待做 |
 | **P6** | A-2：dsh-learning 注入通道 A/B（隔离 profile） | 重复无效探索率下降 | 不上生产即回滚 | P0'', P2 | ⬜ 待做 |
 | **P7** | A-3：方法论产出破局 | ≥1 条 methodology active 且被另一项目用上 | git revert | P6 | ⬜ 待做 |
