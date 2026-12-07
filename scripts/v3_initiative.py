@@ -144,14 +144,52 @@ def main(argv: list[str] | None = None) -> int:
         return 0
     print("目标选择:", json.dumps([c.as_dict() for c in candidates], ensure_ascii=False)[:900])
 
-    # 2) 任务 + 研究
-    # 有可续跑的未完成任务 → 续跑它，不新建（新建会丢掉上轮的断点与上下文）。
-    resumable = next((c.resumable_task for c in candidates
-                       if c.id == goal["id"] and c.resumable_task), None)
+    # 2) 分解目标 → 当周可执行的步骤
+    #    原来这里直接 `研究：<目标标题>——<期望状态>`——把目标重述一遍当任务。
+    #    实测 5 条任务的 objective 全是这样，checkpoint 全是"今天没有值得推进的"。
+    #    现在先分解（结构化闸门把关：空洞的动作、不可判定的产出一律拒收），
+    #    再拿第一步去执行。
+    decomposition = None
+    if not resumable:
+        decomposition = rt.decompose_goal(
+            goal["id"], situation=situation, fixed_state=fixed_state,
+            constraints="只读数据、无下单权限、免费资源",
+            budget_tokens=500_000,
+        )
+        steps = decomposition.get("steps") or []
+        print("分解:", json.dumps({
+            "steps": len(steps),
+            "rejected": len(decomposition.get("rejected") or []),
+            "open_questions": decomposition.get("open_questions") or [],
+        }, ensure_ascii=False)[:600])
+        for s in steps:
+            print(f"  步骤: {s.get('action', '')[:70]}｜产出 {s.get('deliverable', '')[:50]}")
+        if not steps:
+            # 分解不出来 = 这个目标当前推不动 → 记 blocked 并要资源，
+            # 而不是硬凑一个"研究 X"的任务继续空转。
+            reasons = "; ".join(decomposition.get("open_questions") or [])[:200]
+            goals.set_status(goal["id"], "blocked", reason=reasons or "无法分解为可执行步骤")
+            body = (f"目标：{goal['title']}\n分解失败：{reasons or '模型给不出可执行步骤'}\n"
+                    f"需要你决定：目标本身是否可行，或提供缺失的数据/权限")
+            mailbox.enqueue(kind="resource_request", body=body,
+                            dedup_key=f"decomp-{today}-{goal['id']}",
+                            why_now="目标无法分解为可执行步骤，需要澄清或资源",
+                            goal_id=goal["id"], urgency="urgent")
+            print("投递:", send_pending(mailbox, chat_id=chat_id,
+                                        api=_sender()).as_dict())
+            return 0
+
+    # 3) 执行：优先跑分解出的第一步（有可续跑任务则续跑它）
+    step_tasks = [t for t in goals.tasks(goal_id=goal["id"], status="pending")
+                  if t["id"] in (decomposition or {}).get("task_ids", [])]
     if resumable:
         tid = resumable["id"]
         goals.set_task_status(tid, "running", note="主动性循环续跑")
         print(f"续跑任务: {tid}")
+    elif step_tasks:
+        tid = step_tasks[0]["id"]
+        goals.set_task_status(tid, "running", note="主动性循环执行分解出的第一步")
+        print(f"执行分解步骤: {tid}")
     else:
         tid = goals.add_task(objective=f"研究：{goal['title']}——{goal['desired_state'][:80]}",
                              goal_id=goal["id"], constraints="只读数据、无下单权限、免费资源",

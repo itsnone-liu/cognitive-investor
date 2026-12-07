@@ -15,6 +15,7 @@ from dataclasses import dataclass, field
 from typing import Any, Callable
 
 from ci.v3.cognition import CognitionStore, estimate_tokens
+from ci.v3.decompose import decompose_goal
 from ci.v3.goals import GoalError, GoalStore
 from ci.v3.working_set import WorkingSetBuilder
 
@@ -102,6 +103,39 @@ class Runtime:
             params = ", ".join(f"{k}: {v}" for k, v in (spec.params or {}).items()) or "无参数"
             lines.append(f"- {spec.name}({params})：{spec.description}")
         return "\n".join(lines) or "（无工具）"
+
+    def decompose_goal(self, goal_id: str, *, situation: str = "",
+                       fixed_state: str = "", persist: bool = True,
+                       constraints: str = "", budget_tokens: int = 500_000,
+                       known_blockers: list[str] | None = None) -> dict:
+        """把一个目标分解成"当周可执行的步骤"，并落成 tasks。
+
+        2026-12-07 补 B 体系缺的那一层。实测真实 goals.db：6 条目标 / 5 条任务
+        几乎 1:1，任务的 objective 全是 `研究：<目标标题>——<期望状态>`
+        ——**把目标重述一遍**，不是分解。
+
+        与 `plan_goals` 的分工：
+        - `plan_goals` 决定**该做哪个目标**（目标层）
+        - `decompose_goal` 决定**这个目标该怎么做**（步骤层）
+        """
+        goal = self.goals.goal(goal_id)
+        if not goal:
+            return {"error": f"未知目标: {goal_id}"}
+        # 已知卡点：从这个目标之前的任务里把"受阻"的原因捞出来，
+        # 让分解不再重复撞同一个墙。
+        blockers = list(known_blockers or [])
+        for t in self.goals.tasks(goal_id=goal_id, limit=50):
+            if t.get("status") in ("failed", "blocked"):
+                note = str(t.get("checkpoint") or "")
+                if note and note not in blockers:
+                    blockers.append(note)
+        result, task_ids = decompose_goal(
+            self.goals, goal, llm=self.llm, situation=situation,
+            fixed_state=fixed_state, available_tools=list(self.tools.keys()),
+            known_blockers=blockers, constraints=constraints,
+            budget_tokens=budget_tokens, persist=persist,
+        )
+        return {"goal_id": goal_id, **result.as_dict(), "task_ids": task_ids}
 
     def plan_goals(self, *, situation: str, max_new: int = 3,
                    fixed_state: str = "") -> dict:
