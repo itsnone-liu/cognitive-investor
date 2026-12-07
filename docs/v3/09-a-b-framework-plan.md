@@ -63,13 +63,50 @@ CI 先证明 A 的闭环成立  →  dsh-learning 承接通用化  →  两者�
 另修：`commands.js` 两处 `session.events`；`fallbackProbe.model`
 从 `glm-5-turbo`（历史遗留 id）改为 `glm-5.3`（探主模型自己）。
 
+**第三个同源缺陷**（21:13 才发现）：`PI_AI_ERROR: Service remained busy until the
+capacity wait deadline`（llmapi.pro 硬并发 4 的槽位耗尽）落在**两个分类器的盲区**——
+`dsh-llm-pi-ai` 的 `classifyPiAiError()` 把它归为兜底码 `PI_AI_ERROR`，
+而 `PI_AI_ERROR` **不在** `DEFAULT_RETRYABLE_CODES` 里（默认只有
+EMPTY_RESPONSE/RATE_LIMIT/SERVER/TIMEOUT/TRANSPORT）→ SDK 层不重试；
+桥的 `classifyFailure()` 也认不出 → 桥不重试不等待不 fallback → **回合直接失败、
+会话静默**。修法是**双层**而非全局放开：provider 专属 `retryPolicy`
+（显式列 `PI_AI_ERROR`）+ 桥层文案分类加
+`/remained busy|capacity wait deadline|concurrency limit/`。
+
+### 1.3 dsh-learning 的五处缺陷（已提交 `5762137` / `6b50103` / `2289427`）
+
+子代理只读诊断 + 实测复现（非推测）。完整报告：
+`/root/dsh-ws/dsh-learning/docs/DX-2026-12-07-learning-cron-diagnosis.md`
+
+| 缺陷 | 症状 | 修法 | 验证 |
+|---|---|---|---|
+| **P0-1** 致命 | `redact()` 在 **JSON.stringify 之后**做正则替换，第三分支 `[^\s"',;]{8,}` 吞掉结尾反斜杠 → JSON 字符串终止引号被吃 → `JSON.parse` 抛。**nightly 自 12-05 16:04:12 起 100% 崩溃**，12-06/12-07 连续两夜零产出 | 对结构化字段**分别 redact 再 stringify**（比改正则更稳） | 毒会话在生产真实 limits 下：旧代码报 **position 5935**（与生产日志完全一致），新代码产出 13 个 episode、attempts 全合法、密钥已脱敏 |
+| **P0-2** | `normalizeSession` **漏了 try/catch**（同函数里 `decodeSessionLog` 有）→ 一个坏文件让整夜收集抛异常终止，**阻断其后所有文件** | 加 try/catch，坏文件只跳过自己 | skipped 空 |
+| **P0-3** | `listSessionLogs` 只扫 2 层，`sessions-archive/` 实际 3-4 层 → 磁盘 1,013 个会话文件只看到 33 个，**963 个归档会话从未被采集** | 递归下降（最多 6 层）；sessionId 改从会话头读（子代理会话目录名是裸 UUID） | `sessions-archive` 从 **0 → 984 个文件** |
+| **P1-1** | 候选**自己验证自己**：`String(evidence[0]).replace(/:\d+$/,'')` 去掉 `:seq` 得到 `sessionId`，但 `episode_id` 实际是 `sessionId#tN` → 永远查不到 → `after=0` → **没有时间下界** | 新增 `findSourceEpisode()` 按 ref 真实格式定位 | 49 个 candidate 里 **46 个**旧实现查不到源 episode；12-04 晋升的 4 条 env_fact 中 2 条 verified 从 15 掉到 0/1 |
+| **P1-2** | 证据跨度虚高：`String(r).split(':')[0]` 对没有冒号的 `sessionId#tNN` 返回整串 → 每个 turn 算一个独立 session | 新增 `parseEvidenceRef()` 统一解析两格式 | `cog_e52a9be523a4` 的 distinctSessions **5 → 1**（真实值），不再冒充"跨 5 个 session" |
+| **P1-3** | `getCheckpoint` 被 import 却从未调用，`nightly` 也从未传 `sinceTime` → 每晚全量重扫 1,013 个文件，**永远追不上**（每晚只处理最新 40 个） | 用 checkpoint 做时间下界，**按项目分别判断**（全局 MAX 会让新项目的 checkpoint 挡住其他项目） | 第一次 34 文件/inserted 61 → 第二次 40 文件/**inserted 145**（继续推进到新采到的归档数据） |
+
+**测试**：全量 84 passed / 0 fail（原有 78 + 新增 6）。
+
+**下一步（必做）**：
+1. 重跑一次真实 nightly（现在会崩），确认连续两夜正常产出；
+2. 补 963 个归档会话（backfill）；因采集顺序变了，可能需要几晚才能补齐；
+3. 把 46 条查不到源 episode 的 candidate **重新过闸门**——
+   现在闸门修好了，但历史晋升的结论不会自动回滚，需人工复核并降级
+   （子代理指出至少 2 条 env_fact 应降级）；
+4. `cog_e52a9be523a4` 立即降级（distinctSessions 真实值是 1，不该是 active insight）；
+5. 修 `agentMemory` 拥堵（pending=43/50、confirmedChars 105,989 超预算）；
+6. 12-06 的周报渲染的是被污染的 active 集合，需重发；
+7. **在 1–4 完成前保持影子模式不开注入。**
+
 ## 2. A 体系：从复刻到通用，再到取代 evolve
 
 ### 2.1 当前三方现状（实测）
 
 | | evolve | CI 的 A | dsh-learning |
 |---|---|---|---|
-| 存储 | JSON，182 条活 / 118K 字符 / **超预算 5.9 倍**（`memoryMaxChars=20000`，非文档说的 80000） | SQLite，44 节点 / 187 经历 | SQLite，1650 episode / 91 认知 |
+| 存储 | JSON，184 条活 / 120K 字符 / confirmed 114K 字符 vs `memoryMaxChars`（原 80000 → 已调 160000） | SQLite，44 节点 / 187 经历 | SQLite，1650 episode / 91 认知（**闸门修好后可信度待重验**） |
 | 注入 | 3 条 / 1200 字符，每步，**从不回收** | 每次运行组工作集 | **影子模式，从不注入** |
 | 提取 | 只看 user/assistant 文本（**87.6% 的信息在工具侧，看不见**） | 看工具轨迹 ✅ | 看工具轨迹 ✅ |
 | 研究 | 无 | 有（runtime） | Researcher + Topics，311 条 trail |
@@ -79,6 +116,11 @@ CI 先证明 A 的闭环成立  →  dsh-learning 承接通用化  →  两者�
 **第一个坏消息**：dsh-learning 自己的 `docs/05` 诊断的 F1–F6 六条结构性故障，
 到今天**一条都没修**。dsh-learning 是在 evolve 旁边另建了一条更好的链路，
 **没有接管 evolve 的职责**。evolve 仍在生产注入，dsl 在影子模式跑，两者并存。
+
+> **2026-12-07 实测修正**：dsh-learning 侧的问题比 F1–F6 严重得多——
+> **nightly 自 12-05 起 100% 崩溃**，连续两夜零产出，且只看到 1,013 个会话文件
+> 里的 33 个。子代理诊断出 5 处缺陷（含 2 处让 active 集合不可信的闸门缺陷），
+> 已全部修复并提交（见 §1.3）。**在重跑校验前仍保持影子模式不开注入。**
 
 **第二个坏消息**：dsh-learning 的 `methodology` **产出 0 条**。
 库里有 `insight` 2 条（active，跨 session 佐证），`methodology` 一条都没有。
@@ -91,15 +133,30 @@ CI 先证明 A 的闭环成立  →  dsh-learning 承接通用化  →  两者�
 
 ### 2.2 A 的推进三步
 
-**A-1（近期）：修 evolve 的容量爆 —— 这是任何学习能写进去的前提**
+**A-1（近期）：修 evolve 的容量爆 —— 这是任何学习能写进去的前提** ✅ 已完成
 
-- `memoryMaxChars` 20000 → 对齐实际内容量。**用户已决定：直接照搬 dsh-learning
-  的 `activeMaxChars: 120000` + 退役逻辑。**
-- 清 pending 队列（50/50 满则丢弃）。
-- 回填 project：`scripts/v3_memory_rescope.py --map /root/.dsh/backups/rescope_map_20261206.json`。
-  **注意实测**：活记录里 project 为空的是 **93 条**，映射文件只覆盖 71 条，
-  剩 22 条要另判。
-- ⚠️ 这一步要**停桥窗口**。
+> **2026-12-07 实测修正（重要）**：
+> - `memoryMaxChars` **实配是 80000**（不是文档说的 20000 默认值），
+>   confirmed 记忆 114,177 字符 = **143%**（不是 5.9 倍——那是按默认值算的）。
+> - **pending 队列只有 8 条（上限 50），远未满，写入没有被丢弃**——
+>   "写入被拒"的说法是错的。
+> - `memoryMaxChars` 超限的后果**不是拒绝写入**，只是让 `memory_budget`
+>   浮出裁剪候选（evolve 不自动删）。
+> - **evolve v0.8.0 没有 dsh-learning 的 `enforceCapacity` 式自动退役**——
+>   对应物是 `disposalMode: 'suggest'`（只提候选，不自动删）。
+>   ⇒ "照搬 dsh-learning 的退役逻辑"在 evolve 上**没有对应实现**，
+>   实际落地是：把 `memoryMaxChars` 对齐到实际用量（160000），
+>   并把 `disposalMode` 设为 `suggest` 让它自动浮出低价值候选。
+> - **"90% 的记忆是重复"是错的**：evolve 的注入内容是**每次召回时的完整快照**，
+>   不是逐条记忆。所以"压缩注入"这个方向本身不成立。
+>   真正的重复在**会话层**（同一条记忆被注入 17 次）——已由 P1 注入去重器解决。
+
+- ✅ `memoryMaxChars` 80000 → **160000**（confirmed 现状 × 1.15，向上取整到 4 万倍数）
+- ✅ project 回填 **73 条**（71 条旧映射 + 2 条判定为 `stock-selector-v2`）。
+  **剩余 20 条 project 为空的是 `scope=user`**——用户级记忆全局可见是**正确语义**，不动。
+  ⇒ 实测 project 为空的是 93 条，其中 73 条已归位、20 条本就正确。
+- **效果**：本项目可见记忆从 **184 → 123**（省 33% 的无关记忆）
+- ⚠️ 这一步要**停桥窗口**（脚本：`scripts/dsh_stop_bridge_window.sh`，实测全程 22 秒）
 
 **A-2（中）：建注入通道的接管（并存对比，不是立刻替换）**
 
@@ -218,37 +275,59 @@ compaction 只清掉 39 条，因为保留比 0.16 的近期尾部原样保留�
 
 ## 5. 阶段总表
 
-| 阶段 | 内容 | 退出证据 | 回滚 | 依赖 |
-|---|---|---|---|---|
-| **P0** ✅ | A 学习闭环修复（CI） | 真实数据干跑：research 进种子、跨轮晋升判定正确、122 passed | git revert | — |
-| **P0'** ✅ | 桥 rc.3 迁移遗漏修复 | 生产：resume 保留 fable-5-2，无 fallback 循环 | git revert + 重启 | — |
-| **P1** | 会话治理步骤 1：注入淘汰器 | 目标会话 surface 内 evolve 节点数下降，内容不丢 | 删插件行 | P0' |
-| **P1'** | A-1：evolve 容量修复 + project 回填 | 写入不再被丢弃；93 条空 project 处理完 | 备份 + 停桥窗口 | 用户批准停桥 |
-| **P2** | CI 侧 B02 + "目标→步骤"层 | 目标选择不再取 active[0]；每目标有可执行步骤 | git revert | P0 |
-| **P3** | 会话治理步骤 2–4：checkpoint + 交接 | 切会话后新会话含 checkpoint；连续 3 次交接目标不漂移 | 配置开关关 | P1 |
-| **P4** | B04 blocked 自动复评 + B05 状态校验 | blocked 目标在资源补上后自动恢复 | git revert | P2, P3 |
-| **P5** | CI 接入 DSH runtime（工具面换成 DSH 真工具） | CI 能用 bash/web/subagent | git revert | P3 |
-| **P6** | A-2：dsh-learning 注入通道 A/B（隔离 profile） | 重复无效探索率下降 | 不上生产即回滚 | P1', P2 |
-| **P7** | A-3：方法论产出破局 | ≥1 条 methodology active 且被另一项目用上 | git revert | P6 |
-| **P8** | dsh-learning 接管 evolve 记忆职责（分 profile 切） | 无重复注入；可回滚到 evolve | 切回 | P7 |
+| 阶段 | 内容 | 退出证据 | 回滚 | 依赖 | 状态 |
+|---|---|---|---|---|---|
+| **P0** | A 学习闭环修复（CI） | 真实数据干跑：research 进种子、跨轮晋升判定正确、122 passed | git revert | — | ✅ `5af8261` |
+| **P0'** | 桥 rc.3 迁移遗漏修复（3 处同源） | 生产：resume 保留 fable-5-2，无 fallback 循环 | git revert + 重启 | — | ✅ `3ed7258` |
+| **P0''** | dsh-learning 五处缺陷（P0-1/2/3、P1-1/2/3） | 毒会话不崩且产出；archive 984 文件可见；闸门不再自证；84 passed | git revert | — | ✅ `5762137` `6b50103` `2289427` |
+| **P1** | 会话治理步骤 1：注入淘汰器 | 生产：session-c2743f8c 出现 271 次 surface replace | 删插件行 | P0' | ✅ `552a145`+`76bcb52` |
+| **P1'** | A-1：evolve 容量 + project 回填 | 本项目视野 184 → 123；memoryMaxChars → 160000 | 备份 + 停桥窗口 | — | ✅ 实测 22 秒窗口 |
+| **P2** | CI 侧 B02（目标选择） | 不再取 active[0]；真实数据选中"尾盘异常放量阈值标定" | git revert | P0 | ✅ `bc76ee2` |
+| **P2'** | CI 侧"目标→步骤"层 | 每目标有可执行步骤 | git revert | P2 | ⬜ 待做 |
+| **P3** | 会话治理步骤 2–4：checkpoint + 交接（CI 专属） | 切会话后新会话含 checkpoint；连续 3 次交接目标不漂移 | 配置开关关 | P1 | ⬜ 待做 |
+| **P4** | B04 blocked 自动复评 + B05 状态校验 | blocked 目标在资源补上后自动恢复 | git revert | P2, P3 | ⬜ 待做 |
+| **P5** | CI 接入 DSH runtime（工具面换成 DSH 真工具） | CI 能用 bash/web/subagent | git revert | P3 | ⬜ 待做 |
+| **P6** | A-2：dsh-learning 注入通道 A/B（隔离 profile） | 重复无效探索率下降 | 不上生产即回滚 | P0'', P2 | ⬜ 待做 |
+| **P7** | A-3：方法论产出破局 | ≥1 条 methodology active 且被另一项目用上 | git revert | P6 | ⬜ 待做 |
+| **P8** | dsh-learning 接管 evolve 记忆职责（分 profile 切） | 无重复注入；可回滚到 evolve | 切回 | P7 | ⬜ 待做 |
+
+**新增的 P0'' 改变了 A 线的排序**：原计划里 P6（注入 A/B）在 P0 之后就能做，
+但 dsh-learning 的闸门此前**让 active 集合不可信**（候选自证 + 证据跨度虚高）。
+现在闸门修好了，但**历史晋升的结论不会自动回滚**——
+所以在"重新过闸门 + 重跑校验"完成前，P6 仍不能开。
 
 **关键排序理由**：
 - P1 在 P3 前——不淘汰陈旧注入，checkpoint 会被污染。
 - P3 在 P4 前——B 的目标演进依赖稳定的上下文承载。
 - P6 在 P7 前——先证明 dsh-learning 注入更好，再谈方法论产出。
 - P7 在 P8 前——方法论能力是接管 evolve 的前提，否则接管了也接不住。
+- **P0'' 在 P6 前**——闸门不可信时，注入通道对比出来的结论也不可信。
 
 ## 6. 需要外部执行的部分（用户已决定给 Hermes）
 
 **停桥窗口相关**：
-1. **A-1**：evolve 容量修复 + 71 条 project 回填（停桥，实测还有 22 条要另判）。
-2. **P1**：注入淘汰器插件上线（`cordis.patch.yml` 加行；可不停桥，但建议先隔离 profile 验）。
-3. **P3**：会话治理步骤 2–4（改 `/new` 为带交接；新增 checkpoint 插件）。
+1. ✅ **A-1**：evolve 容量修复 + 73 条 project 回填 —— **已由 agent 执行完毕**
+   （脚本 `scripts/dsh_stop_bridge_window.sh`，实测窗口 22 秒）。
+2. ✅ **P1**：注入淘汰器插件上线 —— **已由 agent 执行完毕**（生产验证 271 次去重）。
+3. ⬜ **P3**：会话治理步骤 2–4（改 `/new` 为带交接；新增 checkpoint 插件）——
+   **这才是真正需要 Hermes 做的**，因为它要新增 DSH 插件 + 改桥的 `/new` 路径。
 
 **施工文档已就绪**：
 - 桥改造：`/root/dsh-ws/dsh-feishu/docs/PLAN-2026-12-07-session-governance-bridge-handoff.md`
   （含源码位置表、守卫约束、重启纪律、验证清单、回滚、待定项）
 - 桥缺陷诊断：`/root/dsh-ws/dsh-feishu/docs/DX-2026-12-07-bridge-glm-unexpected-switch.md`
+- dsh-learning 诊断：`/root/dsh-ws/dsh-learning/docs/DX-2026-12-07-learning-cron-diagnosis.md`
+
+**P3 的范围界定（用户 2026-12-07 拍板：会话治理主体是 CI，不是通用 agent）**：
+
+| 层 | 通用 agent | CI |
+|---|---|---|
+| 体积治理（淘汰陈旧注入、压缩参数） | ✅ 需要 | ✅ 需要（已做 P1） |
+| 目标漂移检测 | ❌ 无意义（不用体系 B，没有权威目标源） | ✅ 核心 |
+| checkpoint + 交接 | ❌ 无意义 | ✅ 核心 |
+
+⇒ 桥侧要做成**机制通用、判据可插拔**：漂移判据挂一个权威目标源，
+CI 挂 goal store，通用 agent 留空自动关闭该项。
 
 ## 7. 群会话（用户第 4 问：能不能用群会话）
 
