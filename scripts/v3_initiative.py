@@ -30,7 +30,7 @@ from ci.v3.blocked_review import review_blocked_goals        # noqa: E402
 from ci.v3.checkpoint import CheckpointStore                # noqa: E402
 from ci.v3.cognition import CognitionStore                   # noqa: E402
 from ci.v3.goals import GoalStore                            # noqa: E402
-from ci.v3.goal_selection import select_goal                  # noqa: E402
+from ci.v3.goal_choice import decide_next_goal              # noqa: E402
 from ci.v3.notify import feishu_sender, send_pending         # noqa: E402
 from ci.v3.outbox import Outbox                              # noqa: E402
 from ci.v3.runtime import Runtime                            # noqa: E402
@@ -159,11 +159,44 @@ def main(argv: list[str] | None = None) -> int:
                                         api=_sender()).as_dict())
         return 0
 
-    # 2026-12-07 修 B02：原来固定 `goal = active[0]`——按创建顺序取第一个 active。
-    # 这让自主性退化成"按顺序干活"。现在按证据选：可续跑的任务、认知支撑度
-    # （active vs candidate，只验存在是审阅 B05 指出的问题）、不确定性、
-    # 阻塞年龄、复评时效。选择依据全部留痕，可审计可复现。
-    goal, candidates = select_goal(goals, cog=cog)
+    # 2026-12-07 修 B02 + 架构修正：原来固定 `goal = active[0]`（按创建顺序取），
+    # 后来改成"程序按分数选"——**两个版本都把判断权收走了**。
+    #
+    # 实测证明分数设计是错的：两个目标的实质分完全相同（都是 8.0），
+    # 差别全在"可续跑 +30"——于是"一直研究旧问题、无法方向调整"。
+    #
+    # 现在：**程序提供事实，模型决定方向**。
+    #   程序：陈述每个目标的可核验事实（进度/数据/预算/认知支撑/阻塞），**不排序**
+    #   模型：比较这些方向的价值，决定继续/切换/探索/停止
+    #   程序：校验（动作合法、目标存在），记录理由
+    decision, facts = decide_next_goal(goals, llm=llm_call, cog=cog)
+    print("方向决定:", json.dumps(decision.as_dict(), ensure_ascii=False)[:700])
+    if decision.action == "stop":
+        msg = f"本轮不推进任何目标：{decision.reason or '（无理由）'}"
+        print(msg)
+        if args.send and chat_id:
+            mailbox.enqueue(kind="report", body=msg, dedup_key=f"idle-{today}",
+                            why_now="主动性循环：本轮不推进", urgency="normal")
+            print("投递:", send_pending(mailbox, chat_id=chat_id,
+                                        api=_sender()).as_dict())
+        return 0
+    if decision.action == "explore" and decision.new_goal:
+        # 模型提出新方向 → 走目标提出的三道闸门（贡献路径/认知引用/退役条件）
+        try:
+            gid = goals.propose(
+                title=str(decision.new_goal.get("title") or "")[:80],
+                desired_state=str(decision.new_goal.get("desired_state") or ""),
+                why_contributes=str(decision.new_goal.get("why_contributes") or ""),
+                cognition_refs=[str(x) for x in (decision.new_goal.get("cognition_refs") or [])],
+                falsifier_or_retire=str(decision.new_goal.get("falsifier_or_retire") or ""),
+                uncertainty=str(decision.new_goal.get("uncertainty") or ""),
+                activate=True,
+            )
+            print("模型提出的新方向已建目标:", gid)
+            goal = goals.goal(gid)
+        except Exception as exc:                      # noqa: BLE001
+            print("新方向未通过目标闸门:", exc)
+    goal = goals.goal(decision.goal_id) if decision.goal_id else None
     if goal is None:
         msg = "今天没有值得推进的目标：" + (plan.get("why") or "（候选为空）")
         print(msg)
@@ -173,7 +206,11 @@ def main(argv: list[str] | None = None) -> int:
             print("投递:", send_pending(mailbox, chat_id=chat_id,
                                         api=_sender()).as_dict())
         return 0
-    print("目标选择:", json.dumps([c.as_dict() for c in candidates], ensure_ascii=False)[:900])
+    # 可续跑的任务属于**被选中**的那个目标，不是第一个候选。
+    selected_facts = next((f for f in facts if f.goal_id == goal["id"]), None)
+    resumable = next((t for t in goals.tasks(goal_id=goal["id"], limit=50)
+                      if selected_facts and t["id"] == selected_facts.resumable_task_id),
+                      None)
 
     # 2) 分解目标 → 当周可执行的步骤
     #    原来这里直接 `研究：<目标标题>——<期望状态>`——把目标重述一遍当任务。
