@@ -98,3 +98,20 @@ def test_model_can_reject_reconstruction(tmp_path: Path) -> None:
                   gather_facts(store))
     assert p.should_reconstruct is False
     assert validate_proposal(p) == []
+
+
+def test_materials_include_all_four_sources(tmp_path: Path) -> None:
+    """材料必须覆盖审阅列的四类，不只是张力。
+
+    审阅批评：原实现只给张力，张力为 0 时模型只知道"有 N 条认知"，
+    看不到任何实践经历——没有材料就不可能自主发现重构信号。
+    """
+    store = CognitionStore(tmp_path / "a.db")
+    store.add_node(kind="observation", title="t", claim="承接集中在特定价位",
+                   boundary="仅在放量条件下成立")
+    facts = gather_facts(store)
+    for key in ("experiences", "cognitions", "troubles", "tensions"):
+        assert key in facts, f"材料缺 {key}"
+    # 认知要被放进材料里（而不是只给一个计数）
+    assert facts["cognitions"], "现有认知必须进材料"
+    assert facts["cognition_count"] >= 1
