@@ -38,8 +38,9 @@ def test_theme_strips_version_marker() -> None:
 
 def test_same_topic_different_polarity_is_tension(tmp_path: Path) -> None:
     store = CognitionStore(tmp_path / "a.db")
-    n1 = _node(store, "n1", "hypothesis", "承接有价格敏感区间，不是均匀分布：承接集中在特定价位")
-    n2 = _node(store, "n2", "observation", "承接不是均匀分布：存在价格敏感区间")
+    # kind 组合用评测集验证过的：boundary + observation（精确率 100% 那组）
+    n1 = _node(store, "n1", "boundary", "已测试过的支撑位在首次回踩时，承接资金的价格敏感区间可能远低于支撑位")
+    n2 = _node(store, "n2", "observation", "承接有价格敏感区间，不是均匀分布：承接集中在特定价位")
 
     pairs = structural_tension_pairs(store, min_overlap=0.2)
     assert pairs, "同题一肯定一否定应检出张力"
@@ -49,7 +50,7 @@ def test_same_topic_different_polarity_is_tension(tmp_path: Path) -> None:
 
 def test_unrelated_topics_are_not_tension(tmp_path: Path) -> None:
     store = CognitionStore(tmp_path / "a.db")
-    _node(store, "n1", "hypothesis", "项目根目录为 /root/project/workspace/stock-selector-v2")
+    _node(store, "n1", "boundary", "项目根目录为 /root/project/workspace/stock-selector-v2")
     _node(store, "n2", "observation", "生成中文公文 Word 文档优先用 python-docx")
 
     pairs = structural_tension_pairs(store, min_overlap=0.2)
@@ -58,10 +59,27 @@ def test_unrelated_topics_are_not_tension(tmp_path: Path) -> None:
 
 def test_record_writes_node_edges(tmp_path: Path) -> None:
     store = CognitionStore(tmp_path / "a.db")
-    n1 = _node(store, "n1", "hypothesis", "承接有价格敏感区间，不是均匀分布：承接集中")
-    _node(store, "n2", "observation", "承接不是均匀分布：存在价格敏感区间")
+    n1 = _node(store, "n1", "boundary", "已测试过的支撑位在首次回踩时，承接资金的价格敏感区间可能远低于支撑位")
+    _node(store, "n2", "observation", "承接有价格敏感区间，不是均匀分布：承接集中在特定价位")
 
     ids = record_structural_tensions(store, min_overlap=0.2)
     assert ids, "应记录张力边"
     rels = store.node_relations(n1)
     assert any(r["relation"] == "tensions" for r in rels)
+
+
+def test_hypothesis_observation_is_evidence_not_tension(tmp_path: Path) -> None:
+    """评测集结论：`hypothesis`+`observation` **不是张力**。
+
+    评测集（docs/v3/tension-evalset.json，20 条人工标注）里这一组 11 对
+    只有 2 对是真张力——绝大多数是"假说 vs 支持它的观察"（**证据关系**，
+    不是矛盾）。所以它被排除在张力白名单外。
+
+    这是"宁缺毋滥"的取舍：精确率 100%、召回率 50%。
+    """
+    store = CognitionStore(tmp_path / "a.db")
+    _node(store, "n1", "hypothesis", "承接有价格敏感区间，不是均匀分布：承接集中在特定价位")
+    _node(store, "n2", "observation", "承接不是均匀分布：存在价格敏感区间")
+
+    pairs = structural_tension_pairs(store, min_overlap=0.2)
+    assert not pairs, "假说与它的证据不该判为张力"
