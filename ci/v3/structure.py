@@ -150,3 +150,34 @@ def record_structural_tensions(store: Any, *, min_overlap: float = 0.18,
         )
         ids.append(f"{src}->{dst}")
     return ids
+
+
+def tensions_for_claim(store: Any, claim: str, *, kind: str = "observation",
+                       exclude_id: str = "", min_overlap: float = 0.25,
+                       limit: int = 8) -> list[dict]:
+    """给一条**新**认知找张力对象。
+
+    与 `structural_tension_pairs` 的区别：那个扫全库找所有对；
+    这个只找与**给定 claim** 有张力的那些（归纳时顺带产出用）。
+    """
+    pol = polarity(kind)
+    if pol == "neutral":
+        return []
+    tok_new = tokens_of(claim)
+    rows = store._conn.execute(  # noqa: SLF001
+        "SELECT id, kind, claim, title FROM nodes WHERE status IN ('active','candidate')"
+    ).fetchall()
+    out: list[dict] = []
+    for r in rows:
+        if exclude_id and r["id"] == exclude_id:
+            continue
+        pr = polarity(r["kind"])
+        if pr == "neutral" or pr == pol:
+            continue
+        ov = jaccard(tok_new, tokens_of(f"{r['title'] or ''} {r['claim'] or ''}"))
+        if ov < min_overlap:
+            continue
+        out.append({"id": r["id"], "claim": r["claim"] or "", "kind": r["kind"],
+                    "overlap": round(ov, 3), "conflict": round(min(0.95, 0.4 + ov), 3)})
+    out.sort(key=lambda x: -x["overlap"])
+    return out[:limit]

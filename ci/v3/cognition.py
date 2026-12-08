@@ -322,6 +322,19 @@ class CognitionStore:
             sql += " AND resolved_at IS NULL"
         return [dict(r) for r in self._conn.execute(sql + " ORDER BY created_at DESC", args)]
 
+    def resolve_node_relation(self, src: str, dst: str, relation: str,
+                              *, resolution: str = "") -> bool:
+        """标记一条结构关系已消解（矛盾被解决：一条被推翻、边界被收窄）。
+
+        消解的边不再参与张力聚集——否则重构候选信号会越积越多、永远触发。
+        """
+        with self._conn:
+            cur = self._conn.execute(
+                "UPDATE node_edges SET resolved_at=?, resolution=? "
+                "WHERE src=? AND dst=? AND relation=? AND resolved_at IS NULL",
+                (_now(), resolution or None, src, dst, relation))
+            return cur.rowcount > 0
+
     def tension_clusters(self, *, min_count: int = 2) -> list[dict]:
         """未消解张力的聚集——**认知重构的候选信号**。
 

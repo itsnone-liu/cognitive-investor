@@ -19,6 +19,7 @@ from dataclasses import dataclass, field
 from typing import Callable, Iterable
 
 from ci.v3.cognition import CognitionStore
+from ci.v3.structure import tensions_for_claim
 
 LLM = Callable[[str], tuple[str, dict]]
 
@@ -64,6 +65,7 @@ class LearningReport:
     promoted: int = 0
     self_referential: int = 0
     unverified_quotes: int = 0
+    tensions: int = 0
     node_ids: list[str] = field(default_factory=list)
     problems: list[str] = field(default_factory=list)
     tokens: int = 0
@@ -73,7 +75,7 @@ class LearningReport:
         return {"seeds": self.seeds, "learned": self.learned, "insufficient": self.insufficient,
                 "nothing": self.nothing, "failed": self.failed,
                 "promoted": self.promoted, "self_referential": self.self_referential,
-                "unverified_quotes": self.unverified_quotes,
+                "unverified_quotes": self.unverified_quotes, "tensions": self.tensions,
                 "node_ids": self.node_ids, "problems": self.problems, "tokens": self.tokens}
 
 
@@ -345,6 +347,23 @@ def learn(store: CognitionStore, llm: LLM, *, limit: int = 6,
         rep.self_referential += 1 if verdict["self_referential"] else 0
         if verdict["notes"]:
             rep.notes.extend(verdict["notes"])
+
+        # 2026-12-08：**张力由归纳过程顺带产出**。
+        # 新认知与已有认知对不上时记下来，而不是抹平——
+        # "体系性矛盾"必须有地方表达，否则认知重构无从触发。
+        # 极性来自 **kind**（语义），不是措辞——实测 CI 的 44 条认知里
+        # 42 条含否定词，措辞层启发式全判 0。
+        try:
+            for cand in tensions_for_claim(store, claim,
+                                           kind=(data.get("kind") or "observation"),
+                                           exclude_id=nid, min_overlap=0.25):
+                store.add_node_relation(nid, cand["id"], "tensions",
+                                        weight=cand["conflict"],
+                                        basis=f"与 {cand['kind']} 认知冲突"
+                                              f"（{cand['conflict']:.2f}）")
+                rep.tensions += 1
+        except Exception:                                  # noqa: BLE001
+            pass                                           # 张力检测失败不影响学习
         for q in (data.get("evidence_quotes") or [])[:3]:
             if not isinstance(q, str) or not q.strip():
                 continue
