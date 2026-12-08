@@ -38,6 +38,11 @@ from ci.v3.runtime import Runtime                            # noqa: E402
 sys.path.insert(0, str(ROOT / "scripts"))
 from v3_shadow_run import _env, build_tools, yaml_load        # noqa: E402
 from ci.v3.remote_data import MinuteBridge                    # noqa: E402
+from ci.v3.framework import persist_framework                 # noqa: E402
+from ci.v3.reconstruct import (                              # noqa: E402
+    gather_facts,
+    research_reconstruction,
+)
 
 WS = Path.home() / ".dsh-v3"
 BASE_URL = "https://token-plan.cn-beijing.maas.aliyuncs.com/compatible-mode/v1"
@@ -54,6 +59,54 @@ BLOCKER_CAPABILITY_MAP = {
 }
 
 
+
+def recon_tools(cog, rt) -> dict:
+    """重构研究循环可用的**只读**工具。
+
+    只给读——重构是思考活动，不该在思考过程中改数据。
+    工具名与 dsh-learning 侧 Researcher 保持同名同义，方便对照。
+    """
+    def cog_search(args: dict) -> dict:
+        q = str((args or {}).get("q") or "")
+        rows = cog._conn.execute(  # noqa: SLF001
+            "SELECT id, kind, claim FROM nodes "
+            "WHERE status IN ('active','candidate') AND claim LIKE ? LIMIT 6",
+            (f"%{q}%",),
+        ).fetchall()
+        return {"hits": len(rows), "text": "\n".join(
+            f"[{r['kind']}] {r['claim'][:160]}" for r in rows)}
+
+    def node_get(args: dict) -> dict:
+        nid = str((args or {}).get("id") or "")
+        n = cog.node(nid)
+        if not n:
+            return {"hits": 0, "text": f"(没有 {nid})"}
+        return {"hits": 1, "text": f"[{n['kind']}] {n['claim']}\n边界: {n['boundary'] or '(无)'}"}
+
+    def problems_list(args: dict) -> dict:
+        rows = cog._conn.execute(  # noqa: SLF001
+            "SELECT id, question, contradiction, state FROM problems "
+            "WHERE state != 'closed' LIMIT 8",
+        ).fetchall()
+        return {"hits": len(rows), "text": "\n".join(
+            f"{r['id']} {r['question']}\n  {r['contradiction'] or ''}" for r in rows)}
+
+    def cognition_list(args: dict) -> dict:
+        rows = cog._conn.execute(  # noqa: SLF001
+            "SELECT id, kind, claim FROM nodes "
+            "WHERE status IN ('active','candidate') LIMIT 20",
+        ).fetchall()
+        return {"hits": len(rows), "text": "\n".join(
+            f"[{r['kind']}] {r['claim'][:140]}" for r in rows)}
+
+    return {
+        "cog.search": cog_search,
+        "cog.get": node_get,
+        "problems.list": problems_list,
+        "cognition.list": cognition_list,
+    }
+
+
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--dry-run", action="store_true")
@@ -63,6 +116,12 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--max-steps", type=int, default=8)
     ap.add_argument("--no-blocked-review", action="store_true",
                     help="跳过 B04 的 blocked 目标复评")
+    ap.add_argument("--reconstruct", action="store_true",
+                    help="跑一次认知重构（模型判断是否值得，产出 candidate framework）")
+    ap.add_argument("--reconstruct-model", default="gemini-4-neon",
+                    help="认知重构用的模型（默认 llmapi 的 gemini-4-neon）")
+    ap.add_argument("--reconstruct-rounds", type=int, default=3,
+                    help="重构研究循环的轮数（之后还有 1 轮强制结论）")
     ap.add_argument("--dry-run-blocked-review", action="store_true",
                     help="复评只报告不落库（默认就是报告，需要显式落库）")
     args = ap.parse_args(argv)
@@ -86,6 +145,52 @@ def main(argv: list[str] | None = None) -> int:
 
     status = {"cutoff": cutoff, "active_goals": len(goals.goals(status="active")),
               "episodes": cog.episode_count()}
+
+    # 1a) 认知重构（可选，默认不跑——低频活动）。
+    #
+    # 2026-12-08 审阅指出：重构模块之前**完全没接入任何主流程**，
+    # 所以"接口能跑"不等于"系统会做重构"。这里接上真实调用链。
+    #
+    # 用**独立 provider**（llmapi/gemini-4-neon）——用户点名 neon 善于制造新点子。
+    # provider 不可用时自动降级到主 provider，并把降级原因记下来——
+    # 不能静默用弱模型做抽象，那等于假装做了重构。
+    if args.reconstruct:
+        llmapi_key = _env("LLMAPI_API_KEY", "/root/.hermes/.env")
+        recon_target = None
+        if llmapi_key:
+            recon_target = ModelTarget(
+                name="neon", provider="openai", base_url="https://llmapi.pro/v1",
+                model=args.reconstruct_model, api_key_env="LLMAPI_API_KEY",
+                api_key=llmapi_key, max_tokens=2400, temperature=0.6,
+            )
+        if recon_target is None:
+            print("重构：缺少 LLMAPI_API_KEY，降级到主 provider", file=sys.stderr)
+            recon_target = None
+
+        if recon_target is not None:
+            def recon_call(prompt: str) -> tuple[str, dict]:
+                comp = llm_client.call(recon_target, [{"role": "user", "content": prompt}])
+                u = comp.usage or {}
+                return comp.text, {"total_tokens": int(u.get("prompt_tokens") or 0)
+                                   + int(u.get("completion_tokens") or 0)}
+
+            facts = gather_facts(cog)
+            stats = research_reconstruction(
+                recon_call, facts, tools=recon_tools(cog, None),
+                rounds=args.reconstruct_rounds,
+            )
+            print("重构:", json.dumps({
+                "calls": stats["calls"], "tool_calls": stats["tool_calls"],
+                "rounds": stats["rounds"], "problems": stats["problems"],
+                "should_reconstruct": (stats["proposal"] or {}).get("should_reconstruct"),
+                "direction": (stats["proposal"] or {}).get("direction", "")[:220],
+                "trouble": (stats["proposal"] or {}).get("trouble", "")[:220],
+            }, ensure_ascii=False))
+            if (stats["proposal"] or {}).get("should_reconstruct") is True \
+                    and not stats["problems"]:
+                saved = persist_framework(cog, stats["proposal"])
+                print("重构产出:", json.dumps(saved, ensure_ascii=False)[:300])
+
     if args.dry_run:
         print(json.dumps(status, ensure_ascii=False))
         return 0

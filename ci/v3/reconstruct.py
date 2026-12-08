@@ -343,3 +343,142 @@ def _parse_json(text: str) -> dict | None:
     except json.JSONDecodeError:
         return None
     return data if isinstance(data, dict) else None
+
+
+# ─────────────────────────── 研究循环 ───────────────────────────
+
+RECON_SYSTEM = """你是一个在长期研究中积累了大量认知的 Agent，正在考虑是否要做一次"认知重构"。
+
+重构 = 跳出现在对这类问题的理解框架，换一个角度重新理解，
+可能借用其他领域的结构（数学、物理、经济学、控制论、信号处理、生物学……）。
+
+用你的只读工具去：
+  - 找到你还没看到的**具体经历**（不要凭空设想）
+  - 找到与你的新想法**冲突**的已有认知（主动找反例）
+  - 确认你借来的结构在**什么前提下**成立、在**哪里失效**
+
+不要只做一次判断就收工。如果你的新视角还很薄，去查、去问、去否定它。"""
+
+
+def _parse_json_object(text: str) -> dict | None:
+    s = str(text or "")
+    start = s.find("{")
+    end = s.rfind("}")
+    if start < 0 or end <= start:
+        return None
+    try:
+        data = json.loads(s[start:end + 1])
+    except json.JSONDecodeError:
+        return None
+    return data if isinstance(data, dict) else None
+
+
+def research_reconstruction(llm: LLM, facts: dict, tools: dict | None = None, *,
+                            rounds: int = 3, calls_budget: int = 6,
+                            max_tool_chars: int = 2500) -> dict:
+    """重构的**研究循环**——不是一次提示词调用。
+
+    与 dsh-learning 侧 `researchReconstruction()` 同构：
+    若干轮"计划 → 只读工具调用 → 计划"，最后一轮强制结论。
+
+    审阅意见（成立）：原来"提供材料 → 模型一次性判断 → 返回 JSON"，
+    只能验证模型能不能提出一个有意思的新视角。真实案例指出接下来还应该
+    允许它继续研究——"需求弹性的理论前提是什么？""控制论中的冲激响应是否
+    更适合解释资金行为？""这些概念能不能共同形成一种新的市场认知？"
+
+    工具是**只读**的：程序给的事实是起点，模型自己去找更多。
+
+    @param llm: (prompt) -> (text, meta)
+    @param facts: gather_facts() 的结果
+    @param tools: 名称 → (args) -> {"hits": int, "text": str}
+    @returns {"proposal": dict|None, "problems": list[str], "calls": int,
+              "tool_calls": int, "rounds": int, "error": str|None}
+    """
+    tools = tools or {}
+    stats = {"proposal": None, "problems": [], "calls": 0, "tool_calls": 0,
+             "rounds": 0, "error": None}
+    transcript: list[str] = []
+    material = build_prompt(facts)
+
+    for round_idx in range(max(1, rounds) + 1):
+        forced = round_idx == max(1, rounds)
+        stats["rounds"] = round_idx + 1
+        prompt = "\n".join([
+            material,
+            "",
+            "EVIDENCE SO FAR:\n" + "\n\n".join(transcript) if transcript else "",
+            "",
+            ("You are out of research rounds. CONCLUDE NOW from the evidence you "
+             "already have." if forced else
+             f"Round {round_idx + 1} of {rounds}. Ask up to 3 read-only tool calls, "
+             "or conclude."),
+            ("Reply with ONE JSON object using the output format above. "
+             '"should_reconstruct": false is a valid, honest answer.' if forced else
+             'Reply with ONE JSON object, nothing else. To query, use '
+             '{"calls":[{"tool":"<name>","args":{...}}]}. To conclude, use '
+             '{"conclude":{...}}.'),
+        ]).strip()
+
+        if stats["calls"] >= calls_budget:
+            break
+        stats["calls"] += 1
+
+        try:
+            raw, _meta = llm(prompt)
+        except Exception as exc:                      # noqa: BLE001
+            stats["error"] = str(exc)
+            break
+
+        parsed = _parse_json_object(raw)
+        if not parsed:
+            transcript.append(f"[round {round_idx}] 输出无法解析")
+            continue
+
+        # 两种输出形状都接受：
+        #   {"conclude": {...}}       —— Researcher 风格的包装
+        #   {"should_reconstruct": ...} —— 模型直接给提案（实测 neon 倾向这种）
+        proposal = parsed.get("conclude")
+        if proposal is None and "should_reconstruct" in parsed:
+            proposal = parsed
+        if proposal is not None:
+            stats["proposal"] = proposal
+            stats["problems"] = validate_proposal_dict(proposal)
+            return stats
+
+        for call in parsed.get("calls") or []:
+            fn = tools.get(call.get("tool"))
+            if not fn:
+                continue
+            try:
+                result = fn(call.get("args") or {})
+            except Exception as exc:                  # noqa: BLE001
+                transcript.append(f"[round {round_idx}] {call.get('tool')} 失败: {exc}")
+                continue
+            stats["tool_calls"] += 1
+            hits = result.get("hits", 0) if isinstance(result, dict) else 0
+            text = str(result.get("text", "")) if isinstance(result, dict) else str(result)
+            transcript.append(
+                f"[round {round_idx}] {call.get('tool')} -> {hits} hits\n"
+                f"{text[:max_tool_chars]}")
+
+    stats["problems"] = ["research_budget_exhausted"]
+    return stats
+
+
+def validate_proposal_dict(proposal: dict) -> list[str]:
+    """程序侧的**校验**（不是判断）。"""
+    if not isinstance(proposal, dict):
+        return ["提案不是对象"]
+    if proposal.get("should_reconstruct") is not True:
+        if not str(proposal.get("reason") or "").strip():
+            return ["不重构也要给出理由"]
+        return []
+    problems = []
+    for field, msg in (
+        ("borrowed_from", "缺少 borrowed_from：必须说明借用了哪个领域的什么结构"),
+        ("new_question", "缺少 new_question：推不出新问题的框架不是新框架"),
+        ("how_to_check", "缺少 how_to_check：检验不了的框架只是听起来深刻"),
+    ):
+        if not str(proposal.get(field) or "").strip():
+            problems.append(msg)
+    return problems

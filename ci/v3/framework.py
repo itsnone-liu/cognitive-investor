@@ -28,26 +28,43 @@ from typing import Any
 from ci.v3.reconstruct import ReconstructionProposal
 
 
+def _get(proposal, field: str, default: str = "") -> str:
+    """兼容 dataclass 与 dict 两种提案形态。
+
+    2026-12-08：研究循环返回的是 dict（模型原始 JSON），
+    而单次调用返回的是 ReconstructionProposal——两者都要能落库。
+    """
+    if isinstance(proposal, dict):
+        value = proposal.get(field, default)
+    else:
+        value = getattr(proposal, field, default)
+    return str(value or default)
+
+
 def framework_claim(proposal: ReconstructionProposal) -> str:
     """把重构判断写成一个**可判定的认知主张**。
 
     写法上强制带上"借自哪里"与"推出什么问题"——
     没有这两样的重构产物不成立（讨论里的硬判据）。
     """
-    if not proposal.direction:
+    direction = _get(proposal, "direction")
+    if not direction:
         return ""
-    claim = proposal.direction.strip()
-    if proposal.borrowed_from:
-        claim += f"（借自 {proposal.borrowed_from.strip()}）"
-    if proposal.new_question:
-        claim += f"；由此推出新问题：{proposal.new_question.strip()}"
+    claim = direction.strip()
+    borrowed = _get(proposal, "borrowed_from")
+    question = _get(proposal, "new_question")
+    if borrowed:
+        claim += f"（借自 {borrowed.strip()}）"
+    if question:
+        claim += f"；由此推出新问题：{question.strip()}"
     return claim
 
 
 def framework_boundary(proposal: ReconstructionProposal) -> str:
     """边界——framework 必须说明它在什么条件下不成立。"""
-    if proposal.how_to_check:
-        return f"检验方式：{proposal.how_to_check.strip()}"
+    how = _get(proposal, "how_to_check")
+    if how:
+        return f"检验方式：{how.strip()}"
     return ""
 
 
@@ -62,16 +79,16 @@ def persist_framework(store: Any, proposal: ReconstructionProposal, *,
     claim = framework_claim(proposal)
     if not claim:
         return {"action": "rejected", "reason": "no_direction"}
-    if not proposal.new_question:
+    if not _get(proposal, "new_question"):
         return {"action": "rejected", "reason": "no_new_question"}
     # 没有检验方式的框架只是听起来深刻——按讨论的判据：
     # "一个新概念……如果它能够推导出原来没有想到的问题、关系和解决路径，
     #  才真正具有认知价值。" 推导出来还得**能检验**。
-    if not proposal.how_to_check:
+    if not _get(proposal, "how_to_check"):
         return {"action": "rejected", "reason": "no_how_to_check"}
     node_id = store.add_node(
         kind="framework",
-        title=(proposal.direction or "认知框架")[:18],
+        title=(_get(proposal, "direction") or "认知框架")[:18],
         claim=claim,
         boundary=framework_boundary(proposal),
         derived_from=",".join(episode_ids or []),
