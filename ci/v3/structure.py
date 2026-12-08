@@ -114,13 +114,24 @@ def jaccard(a: set[str], b: set[str]) -> float:
     return inter / union if union else 0.0
 
 
-def polarity(kind: str) -> str:
-    """认知的极性：pos / neg / neutral。"""
+def polarity(kind: str, *, boundary: str = "", counterexamples: str = "") -> str:
+    """认知的极性：pos / neg / neutral。
+
+    2026-12-08：与 dsh-learning 侧 `learner/tension.mjs` 的 `roleOf` **同构**——
+    两边都是"否定面"优先：
+      - kind 本身是边界/假说（CI: boundary/hypothesis；dsl: 无此 kind）
+      - **或**这条认知带着边界/反例内容
+    ⇒ 肯定面 = 其余。
+
+    这样同一个"张力"在两个系统里含义一致——判据可以互相移植。
+    """
     k = str(kind or "")
-    if k in POSITIVE_KINDS:
-        return "pos"
     if k in NEGATIVE_KINDS:
         return "neg"
+    if str(boundary or "").strip() or str(counterexamples or "").strip():
+        return "neg"
+    if k in POSITIVE_KINDS:
+        return "pos"
     return "neutral"
 
 
@@ -134,7 +145,8 @@ def structural_tension_pairs(store: Any, *, min_overlap: float = 0.18,
     **结构**（kind 极性）而不是措辞。
     """
     rows = store._conn.execute(  # noqa: SLF001
-        "SELECT id, kind, claim, title FROM nodes WHERE status IN ('active','candidate')"
+        "SELECT id, kind, claim, title, boundary, counterexamples FROM nodes "
+        "WHERE status IN ('active','candidate')"
     ).fetchall()
     tok = {r["id"]: tokens_of(f"{r['title'] or ''} {r['claim'] or ''}") for r in rows}
     out: list[dict] = []
@@ -157,7 +169,8 @@ def structural_tension_pairs(store: Any, *, min_overlap: float = 0.18,
                 "src_kind": a["kind"], "dst_kind": b["kind"],
                 "src_claim": a["claim"] or "", "dst_claim": b["claim"] or "",
                 "overlap": round(ov, 3),
-                "polarity": f"{polarity(a['kind'])}↔{polarity(b['kind'])}",
+                "polarity": f"{polarity(a['kind'], boundary=a['boundary'], counterexamples=a['counterexamples'])}"
+                            f"↔{polarity(b['kind'], boundary=b['boundary'], counterexamples=b['counterexamples'])}",
             })
     out.sort(key=lambda x: -x["overlap"])
     return out[:limit]
@@ -192,7 +205,8 @@ def tensions_for_claim(store: Any, claim: str, *, kind: str = "observation",
         return []
     tok_new = tokens_of(claim)
     rows = store._conn.execute(  # noqa: SLF001
-        "SELECT id, kind, claim, title FROM nodes WHERE status IN ('active','candidate')"
+        "SELECT id, kind, claim, title, boundary, counterexamples FROM nodes "
+        "WHERE status IN ('active','candidate')"
     ).fetchall()
     out: list[dict] = []
     for r in rows:
