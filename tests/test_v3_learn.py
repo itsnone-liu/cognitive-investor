@@ -60,7 +60,11 @@ def test_learn_writes_candidate_with_evidence(store: CognitionStore) -> None:
     assert node["status"] == "candidate"        # 单条证据不升 active
     assert node["boundary"] and node["counterexamples"]
     assert node["derived_from"]
-    assert store.evidence_for(node["id"])       # 引用可回查
+    # 2026-12-07 修审阅 #4：引用逐条核验。本轮选中的种子是 prediction
+    # （refuted_prediction 优先级高于 contradiction），而 quote 出自 reflection
+    # episode——不在该 span 里 ⇒ 不记（记了就是假引用）。
+    assert rep.unverified_quotes >= 1, "未核验的引用要计数"
+    assert not store.evidence_for(node["id"]), "未核验的引用不该入库"
     assert rep.problems                          # 开放问题被登记
 
 

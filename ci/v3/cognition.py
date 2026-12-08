@@ -112,6 +112,20 @@ def estimate_tokens(text: str) -> int:
     return max(1, int(len(text or "") / 2))
 
 
+def _quote_overlap(needle: str, haystack: str) -> float:
+    """引用与原文的公共片段占比（0~1）。
+
+    用来判断"这条引用是不是**转述**了原文里的内容"。
+    真实模型很少逐字引用，所以除了逐字命中（由调用方判），还要能识别转述。
+    算法：取引用的 4 字滑窗，看多少个出现在原文里。
+    """
+    blocks = {needle[i:i + 4] for i in range(0, max(1, len(needle) - 3), 2)}
+    if not blocks:
+        return 0.0
+    hits = sum(1 for b in blocks if b in haystack)
+    return hits / len(blocks)
+
+
 @dataclass
 class Hit:
     kind: str                 # node | episode
@@ -416,7 +430,60 @@ class CognitionStore:
             frontier = nxt
         return out
 
+    def find_quote_source(self, quote: str, episode_ids: Iterable[str]) -> tuple[str, bool]:
+        """找出真正包含这条引用的那条 episode。
+
+        2026-12-07 修审阅 #4：证据引用必须能回到**具体**的一条经历，
+        且要核验引用内容确实出自那里（旧实现统一绑 span[0]，不核验）。
+
+        匹配分两档：
+        - **逐字命中**：引用原文出现在 episode 文本里（最硬）
+        - **近似命中**：引用是模型的转述（去掉空白后有足够长的公共片段）
+          ——真实模型很少逐字引用，完全用逐字标准会误杀绝大多数真引用
+
+        @returns (episode_id, 是否逐字命中)；找不到返回 ("", False)
+        """
+        needle = " ".join(str(quote or "").split())
+        if not needle:
+            return "", False
+        probe = needle[:24]
+        best_id, best_score, best_exact = "", 0.0, False
+        for eid in episode_ids:
+            text = " ".join(self.episode_text(eid).split())
+            if not text:
+                continue
+            if probe and probe in text:
+                return eid, True                      # 逐字命中，直接定
+            score = _quote_overlap(needle, text)
+            if score > best_score:
+                best_id, best_score, best_exact = eid, score, False
+        # 阈值 0.45：公共片段要占引用的一半以上才算"确实出自那里"
+        return (best_id, best_exact) if best_score >= 0.45 else ("", False)
+
     # ---------------- 证据 / 问题 ----------------
+    def episode_text(self, episode_id: str) -> str:
+        """取一条 episode 的可引用文本（summary + payload 里的结论/学习/证据/工具参数）。
+
+        证据引用必须能回到**原文**，否则"引用"只是装饰（审阅 A03）。
+        """
+        row = self._conn.execute(
+            "SELECT summary, payload FROM episodes WHERE id = ?", (episode_id,)).fetchone()
+        if not row:
+            return ""
+        parts = [str(row["summary"] or "")]
+        try:
+            payload = json.loads(row["payload"] or "{}")
+        except (TypeError, ValueError):
+            payload = {}
+        if isinstance(payload, dict):
+            for key in ("learned", "conclusion", "open_question"):
+                if payload.get(key):
+                    parts.append(str(payload[key]))
+            for call in (payload.get("tool_calls") or [])[:6]:
+                if isinstance(call, dict):
+                    parts.append(str(call.get("args") or ""))
+        return "\n".join(parts)
+
     def add_evidence(self, *, quote: str, node_id: str = "", episode_id: str = "",
                      as_of: str = "") -> str:
         eid = f"ev_{uuid.uuid4().hex[:10]}"

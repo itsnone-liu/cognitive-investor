@@ -63,6 +63,7 @@ class LearningReport:
     failed: int = 0
     promoted: int = 0
     self_referential: int = 0
+    unverified_quotes: int = 0
     node_ids: list[str] = field(default_factory=list)
     problems: list[str] = field(default_factory=list)
     tokens: int = 0
@@ -72,6 +73,7 @@ class LearningReport:
         return {"seeds": self.seeds, "learned": self.learned, "insufficient": self.insufficient,
                 "nothing": self.nothing, "failed": self.failed,
                 "promoted": self.promoted, "self_referential": self.self_referential,
+                "unverified_quotes": self.unverified_quotes,
                 "node_ids": self.node_ids, "problems": self.problems, "tokens": self.tokens}
 
 
@@ -344,8 +346,22 @@ def learn(store: CognitionStore, llm: LLM, *, limit: int = 6,
         if verdict["notes"]:
             rep.notes.extend(verdict["notes"])
         for q in (data.get("evidence_quotes") or [])[:3]:
-            if isinstance(q, str) and q.strip():
-                store.add_evidence(quote=q.strip(), node_id=nid, episode_id=span[0])
+            if not isinstance(q, str) or not q.strip():
+                continue
+            # 2026-12-07 修审阅 #4：证据引用**逐条核验来源**。
+            #
+            # 旧实现把所有 quote 统一绑到 span[0]——于是三条引用指向同一段经历，
+            # 且不检查 quote 是否真的出现在那段经历里。引用失去了可核验性。
+            #
+            # 现在：逐条 quote 在**这组证据里**找真正包含它的那条 episode；
+            # 找不到就**不记这条引用**（记了就是假引用）。
+            quote = q.strip()
+            source, _exact = store.find_quote_source(quote, span)
+            if not source:
+                rep.unverified_quotes += 1
+                rep.notes.append(f"引用未在证据原文中找到：{quote[:40]}")
+                continue
+            store.add_evidence(quote=quote, node_id=nid, episode_id=source)
         if data.get("open_question"):
             pid = store.open_problem(question=str(data["open_question"])[:200],
                                      contradiction="（由抽象过程提出）",
