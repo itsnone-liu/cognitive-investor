@@ -403,10 +403,10 @@ compaction 只清掉 39 条，因为保留比 0.16 的近期尾部原样保留�
 | **P0''** | dsh-learning 五处缺陷（P0-1/2/3、P1-1/2/3） | 毒会话不崩且产出；archive 984 文件可见；闸门不再自证；84 passed | git revert | — | ✅ `5762137` `6b50103` `2289427` |
 | **P1** | 会话治理步骤 1：注入淘汰器 | 生产：session-c2743f8c 出现 271 次 surface replace | 删插件行 | P0' | ✅ `552a145`+`76bcb52` |
 | **P1'** | A-1：evolve 容量 + project 回填 | 本项目视野 184 → 123；memoryMaxChars → 160000 | 备份 + 停桥窗口 | — | ✅ 实测 22 秒窗口 |
-| **P2** | CI 侧 B02（目标选择） | 不再取 active[0]；真实数据选中"尾盘异常放量阈值标定" | git revert | P0 | ✅ `bc76ee2` |
+| **P2** | CI 侧 B02（目标选择）→ **架构修正**：程序提供事实、模型决定方向 | 模型能选到"分数低但更值得做"的方向 | git revert | P0 | ✅ `bc76ee2` → `a5f3beb`（**否定分数设计**，见 §5.2） |
 | **P2'** | CI 侧"目标→步骤"层 | 每目标有可执行步骤；checkpoint 是结构化续跑状态 | git revert | P2 | ✅ `e918937` |
 | **P3** | 会话治理步骤 2–4：checkpoint + 交接（CI 专属） | 切会话后新会话含 checkpoint；连续 3 次交接目标不漂移 | 配置开关关 | P1 | 🟡 CI 侧完成（`fb4a99b` `e57a6ca`）：checkpoint + transcript 有界化；桥侧交接待 Hermes |
-| **P4** | B04 blocked 自动复评 + B05 状态校验 | blocked 目标在资源补上后自动恢复 | git revert | P2, P3 | ✅ `36cbd43`（B04/B05 已做；P3 依赖未满足，暂未接入端到端） |
+| **P4** | B04 blocked 自动复评 + B05 状态校验（按用途区分） | blocked 目标在资源补上后自动恢复；candidate 可作研究起点但不可作已成立事实 | git revert | P2, P3 | ✅ `36cbd43` → `133ce5d`（B05 按审阅意见改） |
 | **P5** | CI 接入 DSH runtime（工具面换成 DSH 真工具） | CI 能用 bash/web/subagent | git revert | P3 | ⬜ 待做 |
 | **P6** | A-2：dsh-learning 注入通道 A/B（隔离 profile） | 重复无效探索率下降 | 不上生产即回滚 | P0'', P2 | 🟡 前提已就绪（闸门修好+active 重审+归档回填+研究循环修复）；A/B 本身待做 |
 | **P7** | A-3：方法论产出破局 | ≥1 条 methodology active 且被另一项目用上 | git revert | P6 | ⬜ 待做 |
