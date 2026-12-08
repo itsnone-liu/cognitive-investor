@@ -115,7 +115,10 @@ RELATIONS = ("abstracts", "supports", "refutes", "depends", "analogous", "revise
 # 这里的是「认知↔认知」的结构关系。分开是因为它们语义不同：
 # depends/supports 表达"这条认知解释哪个问题"，
 # tensions/supersedes/analogy_of 表达"这两条认知之间是什么结构关系"。
-NODE_RELATIONS = ("supports", "tensions", "supersedes", "analogy_of")
+NODE_RELATIONS = ("supports", "compare", "supersedes", "analogy_of")
+# 2026-12-08 按审阅意见：原名 "tensions" 暗示"程序已判定这是矛盾"，
+# 但程序只能判断"值得放在一起比较"，是否真矛盾要由模型判。
+# 所以改名 compare——名实相符。
 
 _WORD = re.compile(r"[A-Za-z0-9_]+|[\u4e00-\u9fff]")
 

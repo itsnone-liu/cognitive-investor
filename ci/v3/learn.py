@@ -19,7 +19,7 @@ from dataclasses import dataclass, field
 from typing import Callable, Iterable
 
 from ci.v3.cognition import CognitionStore
-from ci.v3.structure import tensions_for_claim
+from ci.v3.structure import comparison_candidates_for_claim
 
 LLM = Callable[[str], tuple[str, dict]]
 
@@ -75,7 +75,7 @@ class LearningReport:
         return {"seeds": self.seeds, "learned": self.learned, "insufficient": self.insufficient,
                 "nothing": self.nothing, "failed": self.failed,
                 "promoted": self.promoted, "self_referential": self.self_referential,
-                "unverified_quotes": self.unverified_quotes, "tensions": self.tensions,
+                "unverified_quotes": self.unverified_quotes, "compare": self.tensions,
                 "node_ids": self.node_ids, "problems": self.problems, "tokens": self.tokens}
 
 
@@ -354,10 +354,10 @@ def learn(store: CognitionStore, llm: LLM, *, limit: int = 6,
         # 极性来自 **kind**（语义），不是措辞——实测 CI 的 44 条认知里
         # 42 条含否定词，措辞层启发式全判 0。
         try:
-            for cand in tensions_for_claim(store, claim,
+            for cand in comparison_candidates_for_claim(store, claim,
                                            kind=(data.get("kind") or "observation"),
                                            exclude_id=nid, min_overlap=0.25):
-                store.add_node_relation(nid, cand["id"], "tensions",
+                store.add_node_relation(nid, cand["id"], "compare",
                                         weight=cand["conflict"],
                                         basis=f"与 {cand['kind']} 认知冲突"
                                               f"（{cand['conflict']:.2f}）")

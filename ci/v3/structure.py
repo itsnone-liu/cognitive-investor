@@ -135,7 +135,7 @@ def polarity(kind: str, *, boundary: str = "", counterexamples: str = "") -> str
     return "neutral"
 
 
-def structural_tension_pairs(store: Any, *, min_overlap: float = 0.18,
+def comparison_pairs(store: Any, *, min_overlap: float = 0.18,
                             limit: int = 50) -> list[dict]:
     """找出结构张力对：主题重叠 + 极性相反。
 
@@ -158,9 +158,14 @@ def structural_tension_pairs(store: Any, *, min_overlap: float = 0.18,
             # 为什么不用"极性相反"：评测集显示 `hypothesis`+`observation`
             # 这一组 11 对里只有 2 对是真张力——绝大多数是
             # "假说 vs 支持它的观察"（证据关系，不是矛盾）。
-            pair = tuple(sorted((a["kind"], b["kind"])))
-            if pair not in TENSION_KIND_PAIRS:
-                continue
+            # 2026-12-08 按审阅意见：**不再用 kind 组合白名单判"矛盾"**。
+            #
+            # 原判据（kind 组合 + 极性相反）是我从 20 条评测集统计出来的，
+            # 但审阅指出根本问题：**"是否存在真正的矛盾"应该是模型的语义判断，
+            # 不该由程序用硬编码判据代替**。
+            #
+            # 程序现在只做一件事：挑出**题面相近、值得放在一起比较**的认知对。
+            # 真正是不是矛盾、矛盾在哪，由模型读内容后判断。
             ov = jaccard(tok[a["id"]], tok[b["id"]])
             if ov < min_overlap or ov > TENSION_OVERLAP_MAX:
                 continue
@@ -169,40 +174,45 @@ def structural_tension_pairs(store: Any, *, min_overlap: float = 0.18,
                 "src_kind": a["kind"], "dst_kind": b["kind"],
                 "src_claim": a["claim"] or "", "dst_claim": b["claim"] or "",
                 "overlap": round(ov, 3),
-                "polarity": f"{polarity(a['kind'], boundary=a['boundary'], counterexamples=a['counterexamples'])}"
-                            f"↔{polarity(b['kind'], boundary=b['boundary'], counterexamples=b['counterexamples'])}",
+                "same_topic": True,
+                "note": "题面相近，值得放在一起比较（是否矛盾由模型判断）",
             })
     out.sort(key=lambda x: -x["overlap"])
     return out[:limit]
 
 
-def record_structural_tensions(store: Any, *, min_overlap: float = 0.18,
+def record_comparison_pairs(store: Any, *, min_overlap: float = 0.18,
                               limit: int = 50) -> list[str]:
     """把结构张力写进 node_edges（幂等）。"""
     ids: list[str] = []
-    for pair in structural_tension_pairs(store, min_overlap=min_overlap, limit=limit):
+    for pair in comparison_pairs(store, min_overlap=min_overlap, limit=limit):
         src, dst = sorted([pair["src"], pair["dst"]])
         store.add_node_relation(
-            src, dst, "tensions",
-            weight=min(0.95, 0.4 + pair["overlap"]),
-            basis=f"同题（重叠 {pair['overlap']:.2f}）且极性相反 {pair['polarity']}",
-            note=f"{pair['src_kind']} vs {pair['dst_kind']}",
+            src, dst, "compare",
+            weight=round(pair["overlap"], 3),
+            basis=f"题面相近（重叠 {pair['overlap']:.2f}）",
+            note=f"{pair['src_kind']} vs {pair['dst_kind']}——是否矛盾由模型判断",
         )
         ids.append(f"{src}->{dst}")
     return ids
 
 
-def tensions_for_claim(store: Any, claim: str, *, kind: str = "observation",
+def comparison_candidates_for_claim(store: Any, claim: str, *, kind: str = "observation",
                        exclude_id: str = "", min_overlap: float = 0.25,
                        limit: int = 8) -> list[dict]:
     """给一条**新**认知找张力对象。
 
-    与 `structural_tension_pairs` 的区别：那个扫全库找所有对；
+    与 `comparison_pairs` 的区别：那个扫全库找所有对；
     这个只找与**给定 claim** 有张力的那些（归纳时顺带产出用）。
     """
-    pol = polarity(kind)
-    if pol == "neutral":
-        return []
+    # 2026-12-08 按审阅意见：**不再用"极性相反"筛候选**。
+    #
+    # 审阅的批评（原话要点）："一条认识具备反例和适用边界，恰恰可能说明它是一条
+    # 更加成熟的认识，而不意味着它与其他认识构成矛盾。同样，一个 hypothesis
+    # 也可能是肯定性的假设。" —— 确实成立，我原来的 polarity 判据逻辑上不成立。
+    #
+    # 改法：程序只负责挑出**同题、值得放在一起比较**的认知对；
+    # **它们是否真的矛盾，由模型判断**。
     tok_new = tokens_of(claim)
     rows = store._conn.execute(  # noqa: SLF001
         "SELECT id, kind, claim, title, boundary, counterexamples FROM nodes "
@@ -212,13 +222,13 @@ def tensions_for_claim(store: Any, claim: str, *, kind: str = "observation",
     for r in rows:
         if exclude_id and r["id"] == exclude_id:
             continue
-        pr = polarity(r["kind"])
-        if pr == "neutral" or pr == pol:
-            continue
         ov = jaccard(tok_new, tokens_of(f"{r['title'] or ''} {r['claim'] or ''}"))
         if ov < min_overlap:
             continue
         out.append({"id": r["id"], "claim": r["claim"] or "", "kind": r["kind"],
-                    "overlap": round(ov, 3), "conflict": round(min(0.95, 0.4 + ov), 3)})
+                    "overlap": round(ov, 3),
+                    # 只标注"题面相近"，**不判定矛盾**——那是模型的活。
+                    "same_topic": True,
+                    "note": "题面相近，值得放在一起比较（是否矛盾由模型判断）"})
     out.sort(key=lambda x: -x["overlap"])
     return out[:limit]

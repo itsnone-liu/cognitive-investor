@@ -24,7 +24,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from ci.v3.cognition import CognitionStore          # noqa: E402
 from ci.v3.structure import (  # noqa: E402
     jaccard,
-    structural_tension_pairs,
+    comparison_pairs,
     tokens_of,
 )
 
@@ -34,7 +34,7 @@ DEFAULT_EVAL = Path(__file__).resolve().parents[1] / "docs" / "v3" / "tension-ev
 
 def evaluate(store, cases, min_overlap: float) -> dict:
     """在给定阈值下评测。"""
-    pairs = structural_tension_pairs(store, min_overlap=min_overlap, limit=500)
+    pairs = comparison_pairs(store, min_overlap=min_overlap, limit=500)
     detected = {(p["src"], p["dst"]) for p in pairs}
     detected |= {(p["dst"], p["src"]) for p in pairs}
 
@@ -82,7 +82,7 @@ def main(argv: list[str] | None = None) -> int:
 
     print(f"评测集: {len(cases)} 条（真张力 {sum(1 for c in cases if c['label'] == '真张力')}）")
     v2 = evaluate_v2(store, cases)
-    print(f"\n改进判据（排除'太像'的重复）: 精确率 {v2['precision']:.1%} "
+    print(f"\n候选召回（真张力是否都被挑出来交给模型）: 召回率 {v2['recall']:.1%} "
           f"召回率 {v2['recall']:.1%} F1 {v2['f1']:.3f}")
     print(f"{'阈值':>6} {'TP':>4} {'FP':>4} {'FN':>4} {'精确率':>9} {'召回率':>9} {'F1':>8}")
     for r in results:

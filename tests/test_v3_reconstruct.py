@@ -37,10 +37,10 @@ def test_facts_are_facts_not_scores(tmp_path: Path) -> None:
     store.add_node_relation(
         store._conn.execute("SELECT id FROM nodes LIMIT 1").fetchone()["id"],
         store._conn.execute("SELECT id FROM nodes LIMIT 1 OFFSET 1").fetchone()["id"],
-        "tensions", weight=0.2, note="x")
+        "compare", weight=0.2, note="x")
 
     facts = gather_facts(store)
-    assert facts["tension_count"] >= 1
+    assert facts["compare_count"] >= 1, "程序给的比较候选要进材料"
     assert "priority" not in json.dumps(facts, ensure_ascii=False, default=str)
     assert "score" not in json.dumps(facts, ensure_ascii=False, default=str)
 
@@ -49,7 +49,7 @@ def test_no_tension_still_works(tmp_path: Path) -> None:
     """没有张力时也要能跑——返回事实，不是报错。"""
     store = CognitionStore(tmp_path / "a.db")
     facts = gather_facts(store)
-    assert facts["tension_count"] == 0
+    assert facts["compare_count"] == 0
     assert facts["clusters"] == []
 
 
@@ -110,7 +110,7 @@ def test_materials_include_all_four_sources(tmp_path: Path) -> None:
     store.add_node(kind="observation", title="t", claim="承接集中在特定价位",
                    boundary="仅在放量条件下成立")
     facts = gather_facts(store)
-    for key in ("experiences", "cognitions", "troubles", "tensions"):
+    for key in ("experiences", "cognitions", "troubles", "compare"):
         assert key in facts, f"材料缺 {key}"
     # 认知要被放进材料里（而不是只给一个计数）
     assert facts["cognitions"], "现有认知必须进材料"

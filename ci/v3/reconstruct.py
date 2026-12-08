@@ -34,7 +34,7 @@ import json
 from dataclasses import dataclass, field
 from typing import Any, Callable
 
-from ci.v3.structure import tokens_of, jaccard, theme_of
+from ci.v3.structure import tokens_of, jaccard, theme_of, comparison_pairs
 
 LLM = Callable[[str], tuple[str, dict]]
 
@@ -88,7 +88,7 @@ def gather_facts(store: Any, *, experiences: list[dict] | None = None,
     """
     rows = store._conn.execute(          # noqa: SLF001
         "SELECT src, dst, weight, note FROM node_edges "
-        "WHERE relation='tensions' AND resolved_at IS NULL",
+        "WHERE relation='compare' AND resolved_at IS NULL",
     ).fetchall()
 
     tensions = []
@@ -111,7 +111,7 @@ def gather_facts(store: Any, *, experiences: list[dict] | None = None,
         key = theme_of(t["src_claim"])[:12] or "其他"
         topics.setdefault(key, []).append(t)
 
-    clusters = [{"topic": k, "count": len(v), "tensions": v}
+    clusters = [{"topic": k, "count": len(v), "compare": v}
                 for k, v in topics.items() if len(v) >= 2]
     clusters.sort(key=lambda c: -c["count"])
 
@@ -146,8 +146,8 @@ def gather_facts(store: Any, *, experiences: list[dict] | None = None,
         trouble_rows = []
 
     return {
-        "tension_count": len(tensions),
-        "tensions": tensions[:MAX_TENSIONS],
+        "compare_count": len(tensions),
+        "compare": tensions[:MAX_TENSIONS],
         "clusters": clusters,
         "cognition_count": len(cog_rows),
         "cognitions": cognitions,
@@ -174,7 +174,7 @@ PROMPT = """你是一个在长期研究中积累了大量认知的 Agent。现�
 ## 体系性难题（长期未解决的矛盾与瓶颈）
 {troubles}
 
-## 认知张力（竞争解释、反例和不一致）
+## 值得比较的认知对（程序按结构关系筛出的候选，**是否真矛盾由你判断**）
 {tensions}
 
 # 二、你的任务
@@ -189,7 +189,11 @@ PROMPT = """你是一个在长期研究中积累了大量认知的 Agent。现�
 - 现有理论能够描述现象，却不能解释现象
 - 出现具有较高价值、但原有体系无法处理的新问题
 
-注意：**张力只是其中一种信号，不是主要入口。** 真正要面对的是
+注意：**上面那组"值得比较的认知对"只是程序按结构关系筛出的候选**——
+它们**不保证**彼此矛盾（程序不判断语义矛盾，见下方说明）。
+是否存在真正的矛盾，由你判断。
+
+**张力只是其中一种信号，不是主要入口。** 真正要面对的是
 **现实问题与现有认知体系之间的矛盾**。张力为零、或者张力很小，
 都不代表没有重构的理由——也可能恰恰是"体系已经僵化到看不出矛盾"。
 
@@ -224,7 +228,7 @@ FULL_PROMPT = """你是一个在长期研究中积累了大量认知的 Agent。
 ## 体系性难题（长期未解决的矛盾与瓶颈）
 {troubles}
 
-## 认知张力（竞争解释、反例和不一致）
+## 值得比较的认知对（程序按结构关系筛出的候选，**是否真矛盾由你判断**）
 {tensions}
 
 # 二、你的任务
@@ -238,6 +242,10 @@ FULL_PROMPT = """你是一个在长期研究中积累了大量认知的 Agent。
 - 局部解决方案越来越多，但整个体系越来越复杂
 - 现有理论能够描述现象，却不能解释现象
 - 出现具有较高价值、但原有体系无法处理的新问题
+
+**上面那组"值得比较的认知对"只是程序按结构关系筛出的候选**——
+它们**不保证**彼此矛盾（程序不判断语义矛盾，见下方说明）。
+是否存在真正的矛盾，由你判断。
 
 **张力只是其中一种信号，不是主要入口。** 真正要面对的是
 **现实问题与现有认知体系之间的矛盾**。张力为零或很小，
@@ -279,7 +287,7 @@ def build_prompt(facts: dict) -> str:
         experiences=_fmt(facts.get("experiences") or []),
         cognitions=_fmt(facts.get("cognitions") or []),
         troubles=_fmt(facts.get("troubles") or []),
-        tensions=_fmt(facts.get("tensions") or []),
+        tensions=_fmt(facts.get("compare") or []),
     )
 
 
