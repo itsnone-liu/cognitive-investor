@@ -97,8 +97,15 @@ class GoalStore:
                 parent_ids: Iterable[str] = (), uncertainty: str = "",
                 dependencies: Iterable[str] = (), review_condition: str = "",
                 expected_cost: str = "", priority_rationale: str = "",
-                activate: bool = False) -> str:
-        """提出派生目标。缺贡献路径/认知引用/退役条件 → 直接拒（不是警告）。"""
+                activate: bool = False, purpose: str = "investigate") -> str:
+        """提出派生目标。缺贡献路径/认知引用/退役条件 → 直接拒（不是警告）。
+
+        `purpose` 决定**认知引用的状态门槛**（修 B05）：
+          "investigate"（默认）——研究/验证一个假设。允许引用 candidate 认知：
+            ✓ 因为存在尚未验证的假设，所以建立研究目标去验证它
+          "act"——据以决策/交易。只允许 active 认知：
+            ✗ 不允许因为存在一个候选假设，就把它当作已经成立的认识采取行动
+        """
         missing = [k for k, v in (("why_contributes", why_contributes),
                                   ("falsifier_or_retire", falsifier_or_retire)) if not (v or "").strip()]
         refs = [r for r in cognition_refs if r]
@@ -108,18 +115,34 @@ class GoalStore:
             bad = [r for r in refs if not self.ref_validator(r)]
             if bad:
                 raise GoalError(f"无效目标：引用了不存在的认知 {bad}——引用必须来自 A 的真实节点")
-        # 2026-12-07 修 B05：存在 ≠ 可用。candidate 认知还没确立，
-        # 拿它支撑目标等于建在沙上——只有 active 的认知能支撑新目标。
+        # 2026-12-07 修 B05（按审阅意见改）：**引用状态与引用用途要分开看**。
+        #
+        # 旧实现：只有 active 的认知能支撑目标（allowed_ref_statuses = ("active",)）。
+        # 问题：它把两件事混为一谈了——
+        #   ✓ 因为存在尚未验证的假设，所以建立研究目标去验证它   ← 应该允许
+        #   ✗ 因为存在一个候选假设，所以把它当作已经成立的认识采取行动  ← 应该拒绝
+        #
+        # 很多有价值的研究恰恰是为了验证一个尚未成立的假设。所以现在按**用途**区分：
+        #   purpose="investigate"（研究/验证一个假设）→ 允许引用 candidate
+        #   purpose="act"（据以决策/交易）          → 只允许 active
+        #
+        # 目标默认是 investigate（建目标本身就是在研究），要 act 必须显式声明。
+        allowed = self.allowed_ref_statuses
+        if purpose == "act":
+            allowed = ("active",)
+        else:
+            allowed = tuple(dict.fromkeys(("active", "candidate"))) + tuple(
+                s for s in allowed if s not in ("active", "candidate"))
         if self.ref_status is not None:
             wrong = []
             for r in refs:
                 status = self.ref_status(r)
-                if status is not None and status not in self.allowed_ref_statuses:
+                if status is not None and status not in allowed:
                     wrong.append(f"{r}({status})")
             if wrong:
                 raise GoalError(
                     f"无效目标：引用了未确立的认知 {wrong}——"
-                    f"只有 {'/'.join(self.allowed_ref_statuses)} 的认知能支撑目标"
+                    f"purpose={purpose} 时只允许 {'/'.join(allowed)}"
                     f"（candidate 是候选、superseded/retired 是历史版本）")
         if not refs:
             raise GoalError("无效目标：cognition_refs 为空——目标必须引用 A 的认知，"
