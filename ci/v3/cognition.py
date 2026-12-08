@@ -55,6 +55,30 @@ CREATE TABLE IF NOT EXISTS edges(
   src TEXT NOT NULL, dst TEXT NOT NULL, relation TEXT NOT NULL, note TEXT,
   created_at TEXT NOT NULL, PRIMARY KEY(src, dst, relation));
 
+-- 认知之间的**内部结构关系**（2026-12-07）。
+--
+-- 实测发现（这是"记忆不该是纯粹扁平结构"的直接证据）：
+-- `nodes.derived_from` 存的是**外部源系统的记录 id**（ingest.py:131 写的是
+-- `cog_nodes.id`，形如 `ex_...`/`ep_...`/`nd_...`），**不是 CI 内部的认知节点 id**。
+-- 实测 44 条认知的 43 个"父节点"里，**21 个 nd_ 型全部不在 nodes 表**。
+-- ⇒ 认知图是**断的**，"体系性矛盾"无处表达。
+--
+-- 所以内部结构关系另存一张表，不复用 derived_from（那是 provenance，不是结构）：
+--   relation ∈ supports / tensions / supersedes / analogy_of
+--   tensions 未消解的聚集 = 认知重构的候选信号
+-- 与 dsh-learning 的 cognition_rel **同构**（两边统一，避免各造一套）：
+CREATE TABLE IF NOT EXISTS node_edges(
+  src TEXT NOT NULL, dst TEXT NOT NULL, relation TEXT NOT NULL,
+  weight REAL NOT NULL DEFAULT 0.5,
+  basis TEXT,                                        -- 凭什么建立这条关系
+  note TEXT,                                         -- 人话说明
+  created_at TEXT NOT NULL,
+  resolved_at TEXT,                                  -- 张力何时消解
+  resolution TEXT,                                   -- 怎么消解的
+  PRIMARY KEY(src, dst, relation));
+CREATE INDEX IF NOT EXISTS idx_node_edges_tension
+  ON node_edges(src) WHERE relation='tensions' AND resolved_at IS NULL;
+
 CREATE TABLE IF NOT EXISTS evidence(
   id TEXT PRIMARY KEY, node_id TEXT, episode_id TEXT, quote TEXT,
   as_of TEXT, created_at TEXT NOT NULL);
@@ -84,6 +108,14 @@ CREATE VIRTUAL TABLE IF NOT EXISTS episode_fts USING fts5(
 """
 
 RELATIONS = ("abstracts", "supports", "refutes", "depends", "analogous", "revises")
+
+# 认知之间的**结构关系**（2026-12-07）——与 dsh-learning 的 cognition_rel 同构。
+#
+# 与上面 RELATIONS 的区别：RELATIONS 是「认知↔问题」的旧关系，
+# 这里的是「认知↔认知」的结构关系。分开是因为它们语义不同：
+# depends/supports 表达"这条认知解释哪个问题"，
+# tensions/supersedes/analogy_of 表达"这两条认知之间是什么结构关系"。
+NODE_RELATIONS = ("supports", "tensions", "supersedes", "analogy_of")
 
 _WORD = re.compile(r"[A-Za-z0-9_]+|[\u4e00-\u9fff]")
 
@@ -261,6 +293,57 @@ class CognitionStore:
             self._conn.execute(
                 "INSERT OR IGNORE INTO edges(src,dst,relation,note,created_at) VALUES(?,?,?,?,?)",
                 (src, dst, relation, note, _now()))
+
+    # ---------------- 认知之间的结构关系 ----------------
+    def add_node_relation(self, src: str, dst: str, relation: str, *,
+                          weight: float = 0.5, basis: str = "",
+                          note: str = "") -> None:
+        """登记一条认知之间的结构关系。
+
+        relation 取值：supports / tensions / supersedes / analogy_of
+        （与 dsh-learning 的 cognition_rel 同构——两边统一，避免各造一套。）
+        """
+        if relation not in NODE_RELATIONS:
+            raise ValueError(f"未知关系 {relation}（允许：{NODE_RELATIONS}）")
+        with self._conn:
+            self._conn.execute(
+                "INSERT OR REPLACE INTO node_edges(src,dst,relation,weight,basis,note,"
+                "created_at,resolved_at,resolution) VALUES(?,?,?,?,?,?,?,NULL,NULL)",
+                (src, dst, relation, float(weight), basis, note, _now()))
+
+    def node_relations(self, node_id: str, *, relation: str = "",
+                       unresolved_only: bool = False) -> list[dict]:
+        sql = "SELECT * FROM node_edges WHERE (src=? OR dst=?)"
+        args: list = [node_id, node_id]
+        if relation:
+            sql += " AND relation=?"
+            args.append(relation)
+        if unresolved_only:
+            sql += " AND resolved_at IS NULL"
+        return [dict(r) for r in self._conn.execute(sql + " ORDER BY created_at DESC", args)]
+
+    def tension_clusters(self, *, min_count: int = 2) -> list[dict]:
+        """未消解张力的聚集——**认知重构的候选信号**。
+
+        不是"失败次数够多"，而是"同一个认知与多条认知对不上"。
+        这正是审阅说的"体系性矛盾"在数据层的表达。
+        """
+        rows = self._conn.execute(
+            "SELECT src, COUNT(*) AS n FROM node_edges "
+            "WHERE relation='tensions' AND resolved_at IS NULL "
+            "GROUP BY src HAVING n >= ? ORDER BY n DESC",
+            (int(min_count),),
+        ).fetchall()
+        out = []
+        for r in rows:
+            partners = self._conn.execute(
+                "SELECT dst, weight, note FROM node_edges "
+                "WHERE src=? AND relation='tensions' AND resolved_at IS NULL",
+                (r["src"],),
+            ).fetchall()
+            out.append({"src": r["src"], "tension_count": r["n"],
+                        "partners": [dict(p) for p in partners]})
+        return out
 
     # ---------------- 自证链条 ----------------
     def record_episode_inputs(self, episode_id: str, node_ids: Iterable[str]) -> None:

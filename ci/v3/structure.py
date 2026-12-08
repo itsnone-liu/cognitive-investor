@@ -1,0 +1,152 @@
+"""认知之间的**内部结构**：把扁平的认知连成图。
+
+2026-12-07。
+
+## 为什么需要这一层
+
+实测（真实 CI 库，44 条认知）：
+
+- `nodes.derived_from` 存的是**外部源系统的记录 id**（ingest.py:131 写的是
+  `cog_nodes.id`，形如 `ex_...`/`ep_...`/`nd_...`），**不是 CI 内部的认知节点 id**。
+- 43 个"父节点"里 **21 个 `nd_` 型全部不在 nodes 表**——它们指向外部系统的
+  认知 id，CI 内部没有对应节点。
+- `nodes.parent_id` **全部为空**。
+
+结果：**认知之间没有任何内部结构关系**。于是"体系性矛盾"无处表达，
+认知重构的候选信号在数据层就做不了——不是算法难，是矛盾无处安放。
+
+## 这一层做什么
+
+从**认知内容本身**（kind + claim）重建内部结构：
+
+- **同题**：kind 语义上相容（observation/mechanism 与 boundary/hypothesis
+  谈的是同一件事的正反两面）+ 主题词重叠
+- **结构张力**：同题 + 极性相反（observation/mechanism=肯定面，
+  boundary/hypothesis=否定面）
+
+这与 dsh-learning 的实现同构（那边用 `tokens` 字段做同题键）。
+"""
+
+
+from __future__ import annotations
+
+import re
+from typing import Any
+
+# 认知的"极性"：肯定面 vs 否定面。
+#
+# CI 的 kind 语义（来自 ci/v3/ingest.py 的映射与实际数据）：
+#   observation / mechanism —— 对现象的正面描述
+#   boundary                —— "做不到/不成立"这类否定式边界
+#   hypothesis              —— 尚未确立的猜测（本质是待验证，不是肯定面）
+#   method / framework      —— 组织性的主张（中性）
+POSITIVE_KINDS = frozenset({"observation", "mechanism", "method", "framework"})
+NEGATIVE_KINDS = frozenset({"boundary", "hypothesis"})
+
+_CJK_RE = re.compile(r"[\u4e00-\u9fff]")
+_ASCII_RE = re.compile(r"[A-Za-z0-9_]+")
+
+
+def theme_of(claim: str) -> str:
+    """从 claim 里抽"题"——同一件事的不同说法共享它。
+
+    做法：先剥掉版本标记（`（v3）`/`(v1)`）与引号装饰，再取**开头的主题短语**
+    （第一个句号/冒号/括号之前）。这样"承接有价格敏感区间，不是均匀分布（v3）"
+    与"仅用单一品种的承接指标判断整体市场承接恢复"能落到同一片区域。
+
+    ⚠️ 为什么不用 version 标记分组：实测 v1 的两条节点其实是**不同主题**
+    （"三层过滤" vs "两层结构"），版本号是各自独立的编号，不是系列号。
+    """
+    s = str(claim or "")
+    s = re.sub(r"[（(]v\d+[）)]", "", s)          # 去掉版本标记
+    s = re.split(r"[。；;：:\n]", s)[0]           # 取第一句
+    s = s.strip().strip("「」『』\"'“”")
+    return s[:40]
+
+
+def tokens_of(text: str) -> set[str]:
+    """中文按 2-gram、英文按词切。
+
+    与 dsh-learning 的 lib/bigram.mjs 同构（那边是 ASCII_RUN_RE + CJK_RUN_RE）。
+    """
+    s = str(text or "")
+    out: set[str] = set()
+    for run in _ASCII_RE.findall(s):
+        out.add(run.lower())
+    for run in _CJK_RE.findall(s):
+        if len(run) == 1:
+            out.add(run)
+        else:
+            for i in range(len(run) - 1):
+                out.add(run[i:i + 2])
+    return out
+
+
+def jaccard(a: set[str], b: set[str]) -> float:
+    if not a or not b:
+        return 0.0
+    inter = len(a & b)
+    union = len(a | b)
+    return inter / union if union else 0.0
+
+
+def polarity(kind: str) -> str:
+    """认知的极性：pos / neg / neutral。"""
+    k = str(kind or "")
+    if k in POSITIVE_KINDS:
+        return "pos"
+    if k in NEGATIVE_KINDS:
+        return "neg"
+    return "neutral"
+
+
+def structural_tension_pairs(store: Any, *, min_overlap: float = 0.18,
+                            limit: int = 50) -> list[dict]:
+    """找出结构张力对：主题重叠 + 极性相反。
+
+    与措辞层启发式的区别（实测）：CI 的 44 条认知里 42 条含否定词，
+    两两最大 jaccard 0.445——**主题是重叠的，但否定极性也相同**，
+    所以"一肯定一否定"的措辞启发式全判 0。真正的张力必须靠
+    **结构**（kind 极性）而不是措辞。
+    """
+    rows = store._conn.execute(  # noqa: SLF001
+        "SELECT id, kind, claim, title FROM nodes WHERE status IN ('active','candidate')"
+    ).fetchall()
+    tok = {r["id"]: tokens_of(f"{r['title'] or ''} {r['claim'] or ''}") for r in rows}
+    out: list[dict] = []
+    for i, a in enumerate(rows):
+        pa = polarity(a["kind"])
+        if pa == "neutral":
+            continue
+        for b in rows[i + 1:]:
+            pb = polarity(b["kind"])
+            if pa == pb or pb == "neutral":
+                continue
+            ov = jaccard(tok[a["id"]], tok[b["id"]])
+            if ov < min_overlap:
+                continue
+            out.append({
+                "src": a["id"], "dst": b["id"],
+                "src_kind": a["kind"], "dst_kind": b["kind"],
+                "src_claim": a["claim"] or "", "dst_claim": b["claim"] or "",
+                "overlap": round(ov, 3),
+                "polarity": f"{pa}↔{pb}",
+            })
+    out.sort(key=lambda x: -x["overlap"])
+    return out[:limit]
+
+
+def record_structural_tensions(store: Any, *, min_overlap: float = 0.18,
+                              limit: int = 50) -> list[str]:
+    """把结构张力写进 node_edges（幂等）。"""
+    ids: list[str] = []
+    for pair in structural_tension_pairs(store, min_overlap=min_overlap, limit=limit):
+        src, dst = sorted([pair["src"], pair["dst"]])
+        store.add_node_relation(
+            src, dst, "tensions",
+            weight=min(0.95, 0.4 + pair["overlap"]),
+            basis=f"同题（重叠 {pair['overlap']:.2f}）且极性相反 {pair['polarity']}",
+            note=f"{pair['src_kind']} vs {pair['dst_kind']}",
+        )
+        ids.append(f"{src}->{dst}")
+    return ids
