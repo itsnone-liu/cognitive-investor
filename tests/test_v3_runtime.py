@@ -219,6 +219,44 @@ def test_repeated_identical_call_is_not_reexecuted(env) -> None:
     assert res.ok and res.outcome == "concluded"
 
 
+def test_model_repeating_same_call_forever_terminates(env) -> None:
+    """模型一直重复同一个调用时，任务必须终止——不能死循环。
+
+    回归测试（2026-12-09）：重复调用原本不占步数（step -= 1），
+    模型若永远重复同一个调用，`step` 永不增长 ⇒ while 循环不退出 ⇒
+    整个任务挂死（当时把 tests/test_v3_runtime.py 整个文件跑挂）。
+    """
+    cog, goals = env
+
+    def llm(prompt: str):
+        # 永远返回同一个调用，从不收敛
+        return json.dumps({"tool": "noop", "args": {}}), {"total_tokens": 5}
+
+    rt = Runtime(cognition=cog, goals=goals, llm=llm, max_steps=3,
+                 tools=[ToolSpec("noop", "空操作", {}, lambda **k: {})])
+    tid = goals.add_task(objective="永不收敛")
+    res = rt.run_task(tid)
+    assert not res.ok
+    assert res.steps >= 3                          # 步数确实走到了上限
+    assert res.outcome in ("step_limit", "error")  # 而不是无限跑
+
+
+def test_repeat_budget_is_bounded(env) -> None:
+    """重复调用的次数有上限——不会无限留痕。"""
+    cog, goals = env
+
+    def llm(prompt: str):
+        return json.dumps({"tool": "noop", "args": {}}), {"total_tokens": 5}
+
+    rt = Runtime(cognition=cog, goals=goals, llm=llm, max_steps=5, max_repeats=2,
+                 tools=[ToolSpec("noop", "空操作", {}, lambda **k: {})])
+    tid = goals.add_task(objective="x")
+    res = rt.run_task(tid)
+    repeats = [c for c in res.tool_calls if c.get("repeat")]
+    assert len(repeats) <= 5 + 3                 # 每个 key 最多 max_repeats 次
+    assert res.steps <= 5
+
+
 def test_min_evidence_required_before_conclusion(env) -> None:
     """少于最小工具调用次数时先被退回一次，不直接接受结论。"""
     cog, goals = env

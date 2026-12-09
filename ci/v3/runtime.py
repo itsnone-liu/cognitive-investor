@@ -82,7 +82,8 @@ class Runtime:
                  max_steps: int = MAX_STEPS, min_tool_calls: int = 0,
                  checkpoints: "CheckpointStore | None" = None,
                  transcript_max_chars: int = 24_000,
-                 transcript_keep_steps: int = 4) -> None:
+                 transcript_keep_steps: int = 4,
+                 max_repeats: int = 3) -> None:
         self.cog = cognition
         self.goals = goals
         goals.ref_validator = lambda rid: cognition.node(rid) is not None
@@ -105,6 +106,13 @@ class Runtime:
         # 实测：不设这条，模型第一步就丢一句"无事可做"交差。默认 0（库语义），
         # 研究型入口（shadow/initiative）设 2。
         self.min_tool_calls = min_tool_calls
+        # 2026-12-09 修死循环：重复调用**不占步数**（step -= 1），但如果模型
+        # 一直重复同一个调用，`step` 永远回不到 steps ⇒ while 循环不退出 ⇒
+        # 整个任务挂死（实测 tests/test_v3_runtime.py 整个文件跑不完）。
+        #
+        # 原来只防"原地打转"，没防"无限打转"。现在给重复次数设上限：
+        # 超过 max_repeats 就**占一个步数**（不再 step -= 1），让循环自然收敛。
+        self.max_repeats = max(0, int(max_repeats))
         # 结构性保证：下单类工具即使被误注册也不会执行
         self._forbidden = ("order_submit", "submit_order", "trade", "buy", "sell")
 
@@ -245,6 +253,7 @@ class Runtime:
                       + progress_block]
         steps = max_steps or self.max_steps
         seen_calls: dict[str, str] = {}          # (tool+args) → 首次返回摘要，防原地打转
+        repeat_counts: dict[str, int] = {}       # (tool+args) → 已重复次数
         step = 0
 
         def _compact_transcript() -> None:
@@ -270,7 +279,17 @@ class Runtime:
                        f"需要细节请重新调用工具（不要凭记忆断言）。")
             transcript[:] = head + [summary] + tail
 
+        # 双重保险：steps 是"有效步数"上限，但重复调用会 step -= 1 不占步数，
+        # 所以再加一个**绝对迭代次数**上限，保证循环一定终止。
+        max_iters = steps * (self.max_repeats + 2) + 8
+        iters = 0
         while step < steps:                      # 重复调用被拦下时不消耗步数
+            iters += 1
+            if iters > max_iters:
+                res.error = (f"迭代次数超过上限（{max_iters}）——模型反复要求同一动作，"
+                             f"未能在步数内收敛")
+                res.outcome = "error"
+                break
             step += 1
             res.steps = step
             last = step == steps
@@ -351,12 +370,17 @@ class Runtime:
                 continue
             call_key = f"{name}:{json.dumps(data.get('args') or {}, sort_keys=True, ensure_ascii=False)}"
             if call_key in seen_calls:
+                repeats = repeat_counts.get(call_key, 0) + 1
+                repeat_counts[call_key] = repeats
                 transcript.append(
                     f"# 第{step}步\n**你刚刚已经用相同参数调用过 {name}**，结果就在上面的上下文里。"
                     f"不要重复调用：要么换参数/换工具，要么现在收敛。")
                 res.tool_calls.append({"tool": name, "args": data.get("args") or {},
                                        "repeat": True})
-                step -= 1                        # 不占步数，但仍留痕
+                # 前几次重复不占步数（给模型机会改参数），
+                # 但超过上限就必须占步数——否则模型一直重复 ⇒ step 永不增长 ⇒ 死循环。
+                if repeats <= self.max_repeats:
+                    step -= 1                    # 不占步数，但仍留痕
                 continue
             spec = self.tools.get(name)
             if not spec:
