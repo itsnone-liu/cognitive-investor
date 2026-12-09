@@ -134,6 +134,24 @@ def main(argv: list[str] | None = None) -> int:
     goals = GoalStore(WS / "data" / "goals.db", root_goal=root_goal)
     mailbox = Outbox(WS / "data" / "mailbox.db")
 
+    # 2026-12-09（审阅意见）：**统一预算必须先于任何模型调用建立**。
+    #
+    # 原来的顺序是：重构分支（自己直连 llm_client）→ dry-run 判断 → 建预算池。
+    # 三个问题：
+    #   ① 重构的模型调用**不在统一预算内**——它绕过 BudgetGateway 直接调
+    #      llm_client.call()。"Alpha 的主要自主活动受每日 Token 预算约束"
+    #      这条约束对新供应商不生效。
+    #   ② **dry-run 仍会产生外部调用**——重构代码在 dry-run 判断之前。
+    #      "--dry-run 只组装不调模型"（脚本自己的 help 文本）没有兑现。
+    #   ③ provider 降级只是**打印**一句话，recon_target 仍然是 None，
+    #      整个重构分支被跳过——"降级到主 provider"没有真正实现。
+    today = date.today().isoformat()
+    gwb = BudgetGateway(WS / "data" / "budget.db")
+    created = gwb.ensure_day(today, ((cfg.get("budget") or {}).get("pools")
+                                   or {"default": 50_000_000}))
+    if created:
+        print("今日建池:", created)
+
     token = _env("CI_GATEWAY_TOKEN", "/etc/cognitive-investor/agent.env")
     gw = GatewayClient("http://100.94.254.42:8770", token, timeout_s=30)
     fresh = gw._get("/market/freshness")
@@ -154,25 +172,61 @@ def main(argv: list[str] | None = None) -> int:
     # 用**独立 provider**（llmapi/gemini-4-neon）——用户点名 neon 善于制造新点子。
     # provider 不可用时自动降级到主 provider，并把降级原因记下来——
     # 不能静默用弱模型做抽象，那等于假装做了重构。
-    if args.reconstruct:
+    #
+    # 2026-12-09（审阅意见）修三点：
+    #   ① 重构的模型调用**纳入统一预算**（走 gwb.reserve/settle，不再直连）
+    #   ② **dry-run 不产生任何外部调用**（重构分支整体移到 dry-run 判断之后）
+    #   ③ provider 降级**真正执行**（缺 key 时用主 provider 跑，不是跳过）
+    if args.reconstruct and not args.dry_run:
         llmapi_key = _env("LLMAPI_API_KEY", "/root/.hermes/.env")
+        main_key = _env("TOKENPLAN_API_KEY", "/root/.hermes/.env")
         recon_target = None
+        degraded = ""
         if llmapi_key:
             recon_target = ModelTarget(
                 name="neon", provider="openai", base_url="https://llmapi.pro/v1",
                 model=args.reconstruct_model, api_key_env="LLMAPI_API_KEY",
                 api_key=llmapi_key, max_tokens=2400, temperature=0.6,
             )
-        if recon_target is None:
-            print("重构：缺少 LLMAPI_API_KEY，降级到主 provider", file=sys.stderr)
-            recon_target = None
+        else:
+            degraded = (f"缺少 LLMAPI_API_KEY，重构从 {args.reconstruct_model} "
+                        f"降级到主 provider")
+            print(f"重构：{degraded}", file=sys.stderr)
+            if main_key:
+                recon_target = ModelTarget(
+                    name="tp-fallback", provider="openai", base_url=BASE_URL,
+                    model=args.model, api_key_env="TOKENPLAN_API_KEY",
+                    api_key=main_key, max_tokens=2400, temperature=0.6,
+                    extra_body={"enable_thinking": False},
+                )
+            else:
+                print("重构：主 provider 也没有 key，跳过重构（不静默假装做过）",
+                      file=sys.stderr)
 
         if recon_target is not None:
+            recon_spent = {"tokens": 0}
+
             def recon_call(prompt: str) -> tuple[str, dict]:
-                comp = llm_client.call(recon_target, [{"role": "user", "content": prompt}])
+                # 走**统一预算**：预留 → 执行 → 结算。失败也要结算（否则重试漏账）。
+                try:
+                    res = gwb.reserve(today, max(200, len(prompt) // 2), 2400,
+                                      pool="default",
+                                      meta={"task": "reconstruct", "model": recon_target.model})
+                except BudgetExceeded as exc:
+                    raise RuntimeError(f"重构额度不足：{exc}") from exc
+                try:
+                    comp = llm_client.call(recon_target, [{"role": "user", "content": prompt}])
+                except Exception:
+                    gwb.settle(res, input_tokens=None, output_tokens=None,
+                               cost_basis="error")
+                    raise
                 u = comp.usage or {}
-                return comp.text, {"total_tokens": int(u.get("prompt_tokens") or 0)
-                                   + int(u.get("completion_tokens") or 0)}
+                gwb.settle(res, input_tokens=u.get("prompt_tokens"),
+                           output_tokens=u.get("completion_tokens"),
+                           model=recon_target.model, provider=recon_target.name)
+                n = int(u.get("prompt_tokens") or 0) + int(u.get("completion_tokens") or 0)
+                recon_spent["tokens"] += n
+                return comp.text, {"total_tokens": n}
 
             facts = gather_facts(cog)
             stats = research_reconstruction(
@@ -182,6 +236,8 @@ def main(argv: list[str] | None = None) -> int:
             print("重构:", json.dumps({
                 "calls": stats["calls"], "tool_calls": stats["tool_calls"],
                 "rounds": stats["rounds"], "problems": stats["problems"],
+                "model": recon_target.model, "degraded": degraded,
+                "tokens": recon_spent["tokens"],
                 "should_reconstruct": (stats["proposal"] or {}).get("should_reconstruct"),
                 "direction": (stats["proposal"] or {}).get("direction", "")[:220],
                 "trouble": (stats["proposal"] or {}).get("trouble", "")[:220],
@@ -192,15 +248,12 @@ def main(argv: list[str] | None = None) -> int:
                 print("重构产出:", json.dumps(saved, ensure_ascii=False)[:300])
 
     if args.dry_run:
+        # dry-run：**只组装不调模型**。重构分支在上面已经被 `not args.dry_run`
+        # 挡掉了，所以这里不会有任何外部调用。
         print(json.dumps(status, ensure_ascii=False))
         return 0
 
-    today = date.today().isoformat()
-    gwb = BudgetGateway(WS / "data" / "budget.db")
-    created = gwb.ensure_day(today, ((cfg.get("budget") or {}).get("pools")
-                                     or {"default": 50_000_000}))
-    if created:
-        print("今日建池:", created)
+    # 预算池已在上面建好（统一预算必须先于任何模型调用建立）。
     key = _env("TOKENPLAN_API_KEY", "/root/.hermes/.env")
     if not key:
         print("缺少 TOKENPLAN_API_KEY", file=sys.stderr)
