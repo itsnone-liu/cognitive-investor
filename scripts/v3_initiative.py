@@ -39,6 +39,7 @@ sys.path.insert(0, str(ROOT / "scripts"))
 from v3_shadow_run import _env, build_tools, yaml_load        # noqa: E402
 from ci.v3.remote_data import MinuteBridge                    # noqa: E402
 from ci.v3.framework import persist_framework                 # noqa: E402
+from ci.v3.verification import persist_verifiable_framework   # noqa: E402
 from ci.v3.reconstruct import (                              # noqa: E402
     gather_facts,
     research_reconstruction,
@@ -244,7 +245,11 @@ def main(argv: list[str] | None = None) -> int:
             }, ensure_ascii=False))
             if (stats["proposal"] or {}).get("should_reconstruct") is True \
                     and not stats["problems"]:
-                saved = persist_framework(cog, stats["proposal"])
+                # 落成**带完整验证档案**的 candidate（审阅意见）：
+                # 八个字段 + origin + 验证状态。
+                # ⚠️ 状态从 candidate 开始，**不进 validating**——
+                # 那是系统 B 的决定，系统 A 不自动制造研究任务。
+                saved = persist_verifiable_framework(cog, stats["proposal"])
                 print("重构产出:", json.dumps(saved, ensure_ascii=False)[:300])
 
     if args.dry_run:

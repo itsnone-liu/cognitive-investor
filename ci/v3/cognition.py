@@ -83,6 +83,42 @@ CREATE TABLE IF NOT EXISTS evidence(
   id TEXT PRIMARY KEY, node_id TEXT, episode_id TEXT, quote TEXT,
   as_of TEXT, created_at TEXT NOT NULL);
 
+-- ── 候选认知框架的验证档案（2026-12-09，审阅意见）────────────────────
+--
+-- "认知不是一条静态结论，而是一个具有自身发展历史的对象。"
+--
+-- 一条 candidate framework 除了 claim 之外还要记：
+--   original_problem  为什么需要这个新框架
+--   prior_understanding 它试图突破什么
+--   new_understanding 它改变了哪些概念及关系
+--   theory_source     借用了什么知识结构
+--   incremental_inference 原框架无法提供的新解释或预测
+--   how_to_check       怎么检验
+--   boundary           当前边界
+--   origin             怎么来的（induction / analogy / external）
+--   state              验证状态（candidate/validating/deferred/...）
+--   history            演化历史
+--   decisions          B 的决定 + A 的更新结论（JSON 数组）
+--
+-- ⚠️ **candidate → validating 必须由系统 B 显式决定**。
+-- 系统 A 不自动把任何 candidate 变成研究任务——那会产生大量低价值研究任务。
+CREATE TABLE IF NOT EXISTS node_verification(
+  node_id TEXT PRIMARY KEY,
+  original_problem TEXT,
+  prior_understanding TEXT,
+  new_understanding TEXT,
+  theory_source TEXT,
+  incremental_inference TEXT,
+  how_to_check TEXT,
+  boundary TEXT,
+  origin TEXT,
+  state TEXT NOT NULL DEFAULT 'candidate',
+  history TEXT,
+  decisions TEXT,           -- JSON 数组：B 的决定 + A 的更新结论
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL);
+CREATE INDEX IF NOT EXISTS idx_node_verification_state ON node_verification(state);
+
 -- 自证链条标记（2026-12-07，A02 修复的前置条件）：
 -- 当 A 注入认知 → 模型带认知做研究 → research episode 回流 A → 再抽象成更高层认知，
 -- 这个环一旦闭合，A 会把自己说过的话当独立证据加固自己，且每轮都显得"有进展"。
@@ -249,8 +285,14 @@ class CognitionStore:
     def revise_node(self, node_id: str, *, claim: str | None = None,
                     boundary: str | None = None, counterexamples: str | None = None,
                     action_implication: str | None = None,
-                    confidence: float | None = None, reason: str = "") -> str:
-        """修订 = 旧行置 superseded + 新行 revision+1，旧版本不丢。"""
+                    confidence: float | None = None, reason: str = "",
+                    status: str | None = None) -> str:
+        """修订 = 旧行置 superseded + 新行 revision+1，旧版本不丢。
+
+        `status` 给新行用（默认沿用 'active'）。验证生命周期里，
+        一条**被修订的候选框架**必须仍是 candidate——它要靠新证据才能升 active，
+        不能因为"修订过"就自动变成已确立的认知。
+        """
         old = self._conn.execute("SELECT * FROM nodes WHERE id=?", (node_id,)).fetchone()
         if not old:
             raise ValueError(f"未知节点: {node_id}")
@@ -269,7 +311,8 @@ class CognitionStore:
                  counterexamples if counterexamples is not None else old["counterexamples"],
                  action_implication if action_implication is not None
                  else old["action_implication"],
-                 "active", confidence if confidence is not None else old["confidence"],
+                 status or "active",
+                 confidence if confidence is not None else old["confidence"],
                  int(old["revision"]) + 1, old["parent_id"], node_id, now, now,
                  int(old["self_referential"]) if "self_referential" in old.keys() else 0))
             self._conn.execute(
@@ -493,6 +536,77 @@ class CognitionStore:
     def node(self, node_id: str) -> dict | None:
         r = self._conn.execute("SELECT * FROM nodes WHERE id=?", (node_id,)).fetchone()
         return dict(r) if r else None
+
+    # ── 验证档案（2026-12-09，审阅意见）─────────────────────────────
+    # 一条 candidate framework 的"发展历史"存在这里，不在 nodes 表——
+    # nodes 的列各有用途（claim/boundary/...），档案是另一个维度。
+
+    def save_verification(self, node_id: str, record: dict) -> None:
+        """存（覆盖）一条认知的验证档案。"""
+        now = _now()
+        with self._conn:
+            self._conn.execute(
+                "INSERT INTO node_verification(node_id,original_problem,prior_understanding,"
+                "new_understanding,theory_source,incremental_inference,how_to_check,"
+                "boundary,origin,state,history,decisions,created_at,updated_at) "
+                "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?) "
+                "ON CONFLICT(node_id) DO UPDATE SET "
+                "original_problem=excluded.original_problem,"
+                "prior_understanding=excluded.prior_understanding,"
+                "new_understanding=excluded.new_understanding,"
+                "theory_source=excluded.theory_source,"
+                "incremental_inference=excluded.incremental_inference,"
+                "how_to_check=excluded.how_to_check,boundary=excluded.boundary,"
+                "origin=excluded.origin,state=excluded.state,history=excluded.history,"
+                "decisions=excluded.decisions,updated_at=excluded.updated_at",
+                (node_id,
+                 record.get("original_problem", ""), record.get("prior_understanding", ""),
+                 record.get("new_understanding", ""), record.get("theory_source", ""),
+                 record.get("incremental_inference", ""), record.get("how_to_check", ""),
+                 record.get("boundary", ""), record.get("origin", ""),
+                 record.get("state", "candidate"), record.get("history", ""),
+                 json.dumps(record.get("decisions", []), ensure_ascii=False),
+                 record.get("created_at", now), now),
+            )
+
+    def load_verification(self, node_id: str) -> dict | None:
+        """读一条认知的验证档案（decisions 已解析成列表）。"""
+        r = self._conn.execute(
+            "SELECT * FROM node_verification WHERE node_id=?", (node_id,)).fetchone()
+        if not r:
+            return None
+        out = dict(r)
+        try:
+            out["decisions"] = json.loads(out.get("decisions") or "[]")
+        except (TypeError, ValueError):
+            out["decisions"] = []
+        return out
+
+    def verifications(self, *, state: str | None = None,
+                      limit: int = 100) -> list[dict]:
+        """列出验证档案（系统 B 用它判断"哪条值得研究"）。"""
+        sql = "SELECT * FROM node_verification WHERE 1=1"
+        args: list = []
+        if state:
+            sql += " AND state=?"
+            args.append(state)
+        sql += " ORDER BY updated_at DESC LIMIT ?"
+        args.append(limit)
+        out = []
+        for r in self._conn.execute(sql, args):
+            d = dict(r)
+            try:
+                d["decisions"] = json.loads(d.get("decisions") or "[]")
+            except (TypeError, ValueError):
+                d["decisions"] = []
+            out.append(d)
+        return out
+
+    def set_node_status(self, node_id: str, status: str) -> None:
+        """改节点状态（验证结论落地时用：supported→active / refuted→retired）。"""
+        with self._conn:
+            self._conn.execute("UPDATE nodes SET status=?, updated_at=? WHERE id=?",
+                               (status, _now(), node_id))
 
     def nodes(self, *, status: str | None = "active", kind: str | None = None,
               limit: int = 200) -> list[dict]:
