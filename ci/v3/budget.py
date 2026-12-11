@@ -20,6 +20,7 @@
 from __future__ import annotations
 
 import json
+import os
 import sqlite3
 import threading
 import uuid
@@ -61,6 +62,37 @@ CREATE TABLE IF NOT EXISTS deviations(
 
 DEFAULT_POOL = "default"
 TRADE_POOL = "trade"
+
+
+def _pid_alive(pid: int) -> bool:
+    """pid 是否还活着（只在本机能判断）。
+
+    ⚠️ 跨机器时**判不出来** ⇒ 调用方必须保守（当作活着，不回收）。
+    """
+    if not pid or pid <= 0:
+        return True
+    if os.name == "nt":                       # pragma: no cover - Windows 分支
+        # Windows 没有 POSIX kill(pid,0) ⇒ 用 ctypes 查进程句柄。
+        try:
+            import ctypes
+            kernel32 = ctypes.windll.kernel32      # type: ignore[attr-defined]
+            PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+            handle = kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, pid)
+            if not handle:
+                return False
+            kernel32.CloseHandle(handle)
+            return True
+        except Exception:                        # noqa: BLE001
+            return True                         # 判不出来 ⇒ 保守
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True                             # 存在但无权限 ⇒ 活着
+    except OSError:
+        return True
+    return True
 
 
 class BudgetExceeded(RuntimeError):
@@ -334,6 +366,89 @@ class BudgetGateway:
                  _now()))
         return {"reservation_id": res.id, "status": status, "charged": charged,
                 "released": 0, "unknown_calls": unknown_count}
+
+    def reap_stale(self, *, day: str | None = None, pool: str = DEFAULT_POOL,
+                    host: str | None = None) -> list[dict[str, Any]]:
+        """回收**持有者已死**的 held 预留。
+
+        ## 为什么需要它（2026-12-12 实测）
+
+        预算网关的预留发生在**迭代开始时**（async generator 的第一次 `next()`）。
+        如果那之后进程被杀掉（超时、被 kill、机器重启），
+        结算永远跑不到 ⇒ 预留永远停在 `held` ⇒
+        **可用额度越来越少，且是假占用**。
+
+        实测：小白马账本里挂着一笔 109,506 token 的 held 预留，calls=0
+        —— 请求根本没发出去，额度却被占着。
+
+        ## 判定规则（不是"按时间盲放"）
+
+        用户 2026-12-12 明确指出：
+        > 不要简单地按时间自动释放预留额度，
+        > 因为相关模型请求可能已经发生并产生消耗。
+
+        ⇒ 回收依据是**持有者进程是否还活着**：
+
+        | 情况 | 处理 |
+        |---|---|
+        | 持有者 pid 在**同一台机器**且**已不存在** | 回收（按 `unknown` 结算＝按预留额计入） |
+        | 持有者 pid 还活着 | **不动**（请求可能正在进行） |
+        | 持有者在**别的机器** | **不动**（本机判不了死活） |
+        | 记录里没有 pid | **不动**（判不出来 ⇒ 保守） |
+
+        ⇒ 回收时按**保守上界**结算（`unknown`，等于按预留额计入），
+        而不是 void（= 一分不扣）。因为"进程死了"不等于"请求没发生"：
+        请求可能已经发出并产生了消耗，只是结算没跑到。
+        宁可高估，不许漏记（与本模块一贯口径一致）。
+
+        `host` 缺省用当前主机名——**跨机器共享账本时要显式传**，
+        否则会把别的机器的预留误判成"同机且已死"。
+
+        返回被回收的预留摘要。
+        """
+        import socket
+        my_host = host or socket.gethostname()
+        rows = self._conn.execute(
+            "SELECT id,day,pool,reserved,meta_json,created_at FROM reservations"
+            " WHERE status='held'" + (" AND day=?" if day else "") +
+            " AND pool=?", (day, pool) if day else (pool,)).fetchall()
+        reaped: list[dict[str, Any]] = []
+        for row in rows:
+            meta: dict[str, Any] = {}
+            try:
+                meta = json.loads(row["meta_json"] or "{}")
+            except (json.JSONDecodeError, TypeError):
+                meta = {}
+            owner_pid = meta.get("owner_pid")
+            owner_host = meta.get("owner_host")
+            if not owner_pid or owner_host != my_host:
+                continue                      # 判不出来 ⇒ 不动
+            if _pid_alive(int(owner_pid)):
+                continue                      # 持有者还活着 ⇒ 不动
+            # 持有者已死 ⇒ 按保守上界结算（unknown）
+            with self._lock, self._conn:
+                self._conn.execute("BEGIN IMMEDIATE")
+                cur = self._conn.execute(
+                    "SELECT status FROM reservations WHERE id=?", (row["id"],)).fetchone()
+                if cur is None or cur["status"] != "held":
+                    self._conn.execute("ROLLBACK")
+                    continue
+                self._conn.execute(
+                    "UPDATE reservations SET status='unknown', spent=reserved,"
+                    " settled_at=?, meta_json=? WHERE id=?",
+                    (_now(), json.dumps({**meta, "reaped": "owner-dead"},
+                                       ensure_ascii=False), row["id"]))
+                self._conn.execute(
+                    "INSERT INTO calls(id,reservation_id,day,pool,provider,model,request_id,"
+                    "input_tokens,output_tokens,reasoning_tokens,cache_tokens,cost_basis,note,created_at)"
+                    " VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                    (uuid.uuid4().hex, row["id"], row["day"], row["pool"],
+                     meta.get("provider", ""), meta.get("model", ""), "",
+                     None, None, 0, 0, "reaped",
+                     "持有进程已死，按预留额（保守上界）计入", _now()))
+            reaped.append({"id": row["id"], "day": row["day"], "pool": row["pool"],
+                           "reserved": row["reserved"], "created_at": row["created_at"]})
+        return reaped
 
     def load(self, reservation_id: str) -> Reservation:
         """按 id 取回预留的**权威**记录。

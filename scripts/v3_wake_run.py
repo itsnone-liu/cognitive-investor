@@ -183,6 +183,8 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--log", default="")
     ap.add_argument("--release-token", default="",
                     help="只放锁不唤醒（配合 --status 用）")
+    ap.add_argument("--no-reap", action="store_true",
+                    help="不回收陈旧 held 预留（默认每次唤醒前回收）")
     args = ap.parse_args(argv)
 
     goals_db, budget_db, lock_path = _default_db()
@@ -213,6 +215,25 @@ def main(argv: list[str] | None = None) -> int:
         _RunLock(lock_path).release(args.release_token)
         print(json.dumps({"released": True}, ensure_ascii=False))
         return 0
+
+    # ── 0. 回收"持有进程已死"的 held 预留 ────────────────────
+    # ⚠️ 上一轮如果被 kill/超时，结算跑不到 ⇒ 预留永远停在 held
+    #    ⇒ 额度被假占用（实测：小白马账本里挂着 109,506 token 的 held）。
+    #    判据是**进程存活**不是时间（请求可能已发出并产生消耗）。
+    reaped: list[dict[str, Any]] = []
+    if not args.no_reap:
+        try:
+            proc = subprocess.run(
+                [sys.executable, "-m", "ci.v3.budget_cli", "reap", "--day", day],
+                cwd=str(ROOT), env={**os.environ, "CI_BUDGET_DB": str(budget_db),
+                                   "DSH_V3_ROOT": str(budget_db.parent.parent)},
+                capture_output=True, timeout=120)
+            out = (proc.stdout or b"").decode("utf-8", "replace").strip()
+            if out:
+                reaped = (json.loads(out) or {}).get("reservations") or []
+        except Exception as exc:                       # noqa: BLE001
+            # 回收失败不许挡住唤醒——但要留下线索。
+            print(json.dumps({"reap_error": str(exc)}, ensure_ascii=False), file=sys.stderr)
 
     # ── 1. 前置检查 ──────────────────────────────────────────
     gate = WakeGate(

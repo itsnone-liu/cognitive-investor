@@ -189,6 +189,22 @@ def _cmd_void(params: dict[str, Any]) -> int:
     return 0
 
 
+def _cmd_reap(params: dict[str, Any]) -> int:
+    """回收"持有进程已死"的 held 预留。
+
+    ⚠️ 判据是**进程存活**，不是时间。别的机器上的预留动不了
+    （本机判不了死活）⇒ 保守留着。
+    """
+    argv = params["argv"]
+    day = _arg(argv, "--day")
+    pool = _arg(argv, "--pool", DEFAULT_POOL) or DEFAULT_POOL
+    host = _arg(argv, "--host")
+    gw = _gateway(write=True)
+    reaped = gw.reap_stale(day=day, pool=pool, host=host)
+    _ok({"reaped": len(reaped), "reservations": reaped})
+    return 0
+
+
 def _cmd_report(params: dict[str, Any]) -> int:
     argv = params["argv"]
     day = _arg(argv, "--day")
@@ -241,6 +257,7 @@ _SUBCOMMANDS = {
     "void": _cmd_void,
     "report": _cmd_report,
     "calibration": _cmd_calibration,
+    "reap": _cmd_reap,
     "set-limit": _cmd_set_limit,
 }
 
