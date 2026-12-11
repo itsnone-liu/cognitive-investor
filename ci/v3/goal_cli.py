@@ -48,6 +48,26 @@ def _resolve_goals_db() -> Path:
     return _dsh_root() / "data" / "goals.db"
 
 
+def _resolve_goals_db_explicit() -> Path | None:
+    """写操作用的库路径：**必须显式指定**。
+
+    ## 为什么写操作要更严
+
+    2026-12-11 实测踩到：手工跑 `goal_cli propose` 验证新功能时
+    没设 `CI_GOALS_DB` ⇒ 命令**静默写进了真实目标库**
+    （~/.dsh-v3/data/goals.db），留下 3 个占位符目标
+    （desired_state=x / why_contributes=y / falsifier=z）。
+    它们看起来像"Alpha 自己提出的探索性方向"，会污染目标体系、
+    也会被注入到上下文里。
+
+    ⇒ 写操作（propose / revise / set_status / merge / reparent）
+       没有显式目标就**拒绝执行**，并说清楚该设什么环境变量。
+       读操作不受影响（读默认值是合理的）。
+    """
+    raw = os.environ.get("CI_GOALS_DB")
+    return Path(raw) if raw else None
+
+
 def _resolve_cognition_db() -> Path:
     """认知库路径：${DSH_V3_ROOT:-~/.dsh-v3}/data/cognition.db"""
     return _dsh_root() / "data" / "cognition.db"
@@ -151,12 +171,23 @@ def _build_cognition_validators() -> tuple[object, object] | None:
     return ref_validator, ref_status
 
 
-def _build_store(*, strict_root: bool = False) -> GoalStore:
+def _build_store(*, strict_root: bool = False,
+                 require_explicit_db: bool = False) -> GoalStore:
     """构造 GoalStore：解析数据库路径、根目标，接入认知校验。
 
     `strict_root=True` 时，权威根目标读不到就抛错（不让 Agent 用默认目标自主行动）。
+    `require_explicit_db=True` 时，必须显式指定 `CI_GOALS_DB`（写操作专用）。
     """
-    db_path = _resolve_goals_db()
+    if require_explicit_db:
+        db_path = _resolve_goals_db_explicit()
+        if db_path is None:
+            raise GoalError(
+                "写操作必须显式指定目标库：请设置环境变量 CI_GOALS_DB "
+                "（指向要写入的 goals.db）。不指定就默认写真实库这件事已经踩过——"
+                "手工验证时留下的占位数据混进了目标体系。"
+                "如果确实要写真实库，就显式把它指出来。")
+    else:
+        db_path = _resolve_goals_db()
     root_goal = _load_root_goal(strict=strict_root)
     store = GoalStore(db_path, root_goal=root_goal)
 
@@ -445,7 +476,8 @@ def _cmd_propose(params: dict[str, Any]) -> int:
     if missing:
         return _fail(f"缺少必需参数: {missing}")
 
-    store = _build_store(strict_root=params.get("strict_root", False))
+    store = _build_store(strict_root=params.get("strict_root", False),
+                         require_explicit_db=True)
     try:
         goal_id = store.propose(
             title=params["title"],
@@ -473,7 +505,8 @@ def _cmd_revise(params: dict[str, Any]) -> int:
     if not goal_id:
         return _fail("缺少必需参数 --id")
 
-    store = _build_store(strict_root=params.get("strict_root", False))
+    store = _build_store(strict_root=params.get("strict_root", False),
+                         require_explicit_db=True)
     # 检查目标是否存在
     if not store.goal(goal_id):
         return _fail(f"目标不存在: {goal_id}")
@@ -513,7 +546,8 @@ def _cmd_set_status(params: dict[str, Any]) -> int:
     if status not in STATUSES:
         return _fail(f"未知状态 {status}（允许：{STATUSES}）")
 
-    store = _build_store(strict_root=params.get("strict_root", False))
+    store = _build_store(strict_root=params.get("strict_root", False),
+                         require_explicit_db=True)
     if not store.goal(goal_id):
         return _fail(f"目标不存在: {goal_id}")
 
@@ -553,7 +587,8 @@ def _cmd_reparent(params: dict[str, Any]) -> int:
     if "parent_ids" not in params:
         return _fail("缺少必需参数 --parent-ids（传空字符串表示清空父目标）")
 
-    store = _build_store(strict_root=params.get("strict_root", False))
+    store = _build_store(strict_root=params.get("strict_root", False),
+                         require_explicit_db=True)
     if not store.goal(goal_id):
         return _fail(f"目标不存在: {goal_id}")
     try:
@@ -592,7 +627,8 @@ def _cmd_merge(params: dict[str, Any]) -> int:
     if not into:
         return _fail("缺少必需参数 --into（合并到的目标 id）")
 
-    store = _build_store(strict_root=params.get("strict_root", False))
+    store = _build_store(strict_root=params.get("strict_root", False),
+                         require_explicit_db=True)
     if not store.goal(into):
         return _fail(f"目标不存在: {into}")
     missing = [i for i in ids if not store.goal(i)]

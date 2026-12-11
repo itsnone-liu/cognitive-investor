@@ -374,6 +374,52 @@ def test_no_cognition_db_does_not_allow_fake_refs(ws: Path) -> None:
     assert "不存在的认知" in data.get("error", "")
 
 
+# ——— 写操作必须显式指定目标库（2026-12-11）———
+
+def test_write_without_explicit_db_is_refused(ws: Path) -> None:
+    """⚠️ 写操作不设 CI_GOALS_DB ⇒ 拒绝执行。
+
+    2026-12-11 实测踩到：手工跑 `goal_cli propose` 验证新功能时没设
+    `CI_GOALS_DB` ⇒ 命令**静默写进了真实目标库**，留下 3 个占位符目标
+    （desired_state=x / why_contributes=y / falsifier=z）。
+    它们看起来像"Alpha 自己提出的探索性方向"，会污染目标体系。
+
+    ⇒ 写操作没有显式目标就拒绝，并说清楚该设什么。
+    """
+    env = {k: v for k, v in os.environ.items()
+           if k not in ("CI_GOALS_DB", "DSH_V3_ROOT")}
+    import subprocess
+    import sys
+    proc = subprocess.run(
+        [sys.executable, "-m", "ci.v3.goal_cli", "propose",
+         "--title", "不该写进去", "--desired-state", "x",
+         "--why-contributes", "y", "--evidence-note", "z",
+         "--falsifier-or-retire", "w"],
+        capture_output=True, text=True, timeout=15,
+        cwd=Path(__file__).resolve().parents[1], env=env)
+    assert proc.returncode == 2
+    data = json.loads(proc.stdout.strip())
+    assert data["ok"] is False
+    assert "CI_GOALS_DB" in data.get("error", "")
+
+
+def test_read_without_explicit_db_still_works(ws: Path) -> None:
+    """读操作不受影响——读默认值是合理的（只读不会污染）。"""
+    env = {k: v for k, v in os.environ.items()
+           if k not in ("CI_GOALS_DB", "DSH_V3_ROOT")}
+    import subprocess
+    import sys
+    proc = subprocess.run(
+        [sys.executable, "-m", "ci.v3.goal_cli", "list"],
+        capture_output=True, text=True, timeout=15,
+        cwd=Path(__file__).resolve().parents[1], env=env)
+    # 可能因为真实库不存在而失败，但不能是"写操作"那类拒绝
+    if proc.returncode == 0:
+        assert json.loads(proc.stdout.strip())["ok"] is True
+    else:
+        assert "CI_GOALS_DB" not in json.loads(proc.stdout.strip()).get("error", "")
+
+
 # ——— revise ———
 
 def test_revise_missing_id(ws: Path) -> None:
