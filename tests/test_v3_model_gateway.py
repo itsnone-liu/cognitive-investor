@@ -305,11 +305,13 @@ def test_settlement_failure_is_visible_not_silent() -> None:
 
     from ci.v3 import model_gateway
 
-    src = inspect.getsource(model_gateway._Server.gw_handle)
+    src = inspect.getsource(model_gateway._Server._settle)
     assert "except Exception" in src
-    # 不允许出现裸 except（会吞掉名字）
+    # 不允许出现裸 except（会让日志里的 exc 未定义 ⇒ 报错被自己盖住）
     assert "except Exception:" not in src, "裸 except 会让日志里的 exc 未定义"
     assert "except Exception as exc" in src
+    # 而且必须真的打印出来（不能只是 pass）
+    assert "pass" not in src, "记账失败不能静默"
 
 
 def test_gateway_streams_sse_through(tmp_path: Path) -> None:
