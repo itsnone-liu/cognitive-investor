@@ -29,6 +29,8 @@ def main(argv: list[str] | None = None) -> int:
                     help=r"socket 路径；Windows 上用命名管道（\\.\pipe\xxx）")
     ap.add_argument("--goals-db", required=True)
     ap.add_argument("--budget-db", required=True)
+    ap.add_argument("--alpha-account", default="",
+                    help="允许连管道��� Alpha 账户名（本地账户名即可）")
     ap.add_argument("--ready-file", default="",
                     help="就绪后写这个文件（用来等启动）")
     args = ap.parse_args(argv)
@@ -39,7 +41,8 @@ def main(argv: list[str] | None = None) -> int:
     if args.ready_file:
         Path(args.ready_file).write_text("ready\n", encoding="utf-8")
     print(f"[ledger-service] serving on {args.socket}", flush=True)
-    serve(args.socket, goals_db=args.goals_db, budget_db=args.budget_db)
+    serve(args.socket, goals_db=args.goals_db, budget_db=args.budget_db,
+          account=args.alpha_account)
     return 0
 
 

@@ -68,7 +68,17 @@ _GOAL_SUBCOMMANDS = frozenset({
     "list", "get", "search", "propose", "revise",
     "set_status", "events", "injection", "reparent", "merge",
 })
-_BUDGET_SUBCOMMANDS = frozenset({"report", "calibration"})
+#: 预算侧开放的子命令。
+#:
+#: ⚠️ **reserve/settle 也在里面**，这是有意的：
+#: 预算网关（budget-gate 插件，跑在 Alpha 进程里）需要记账，
+#: 而"额度够不够"的判断**必须由持有账本的服务做**
+#: ——`reserve()` 是原子的（先查占用再落账），在客户端做就失去意义了。
+#:
+#: ⇒ Alpha 通过服务 reserve，服务原子地判断额度 ⇒ 绕不过去。
+_BUDGET_SUBCOMMANDS = frozenset({
+    "report", "calibration", "reserve", "settle", "void", "reap",
+})
 
 
 def _run_cli(mod, sub: str, argv: list[str], *, db_env: dict[str, str]) -> dict[str, Any]:
@@ -319,7 +329,36 @@ def _serve_one_pipe(pipe, *, goals_db: str, budget_db: str) -> None:
     win32file.WriteFile(pipe, (json.dumps(reply, ensure_ascii=False) + "\n").encode("utf-8"))
 
 
-def serve_forever_windows(pipe_name: str, *, goals_db: str, budget_db: str) -> None:
+def _alpha_sid(account: str = "") -> str:
+    """Alpha 运行身份的 SID（用于命名管道的 ACL）。
+
+    ⚠️ **为什么 Alpha 要能连命名管道**：
+    管道是"受限服务接口"的**入口**——服务进程持有权威库，
+    Alpha 经它做合法的目标管理操作。
+    ⇒ 管道权限管的是"**能不能调这个接口**"，
+    不是"能不能碰权威库"（那个由服务的文件权限保证）。
+
+    ⇒ 取不到就返回空串（只留 SYSTEM + Administrators），
+    服务仍然可用，只是 Alpha 连不上。
+    """
+    import os
+    # ⚠️ 优先用**参数**；环境变量是备选（服务可以用环境变量配置）。
+    #    2026-12-12 实测踩到：这里原来只读环境变量、忽略了参数
+    #    ⇒ 服务进程里没有那个环境变量 ⇒ SID 一直是空
+    #    ⇒ 管道 ACL 里根本没有 Alpha ⇒ 它连不上（"拒绝访问"）。
+    account = (account or os.environ.get("CI_ALPHA_ACCOUNT", "")).strip()
+    if not account:
+        return ""
+    try:
+        import win32security
+        h = win32security.LookupAccountName(None, account)
+        return win32security.ConvertSidToStringSid(h[0])
+    except Exception:                       # noqa: BLE001
+        return ""
+
+
+def serve_forever_windows(pipe_name: str, *, goals_db: str, budget_db: str,
+                          alpha_account: str = "") -> None:
     """Windows 上的服务进程（命名管道）。
 
     ⚠️ 小白马上 **Python 没有 AF_UNIX**（实测 3.14.3：无该属性），
@@ -334,11 +373,30 @@ def serve_forever_windows(pipe_name: str, *, goals_db: str, budget_db: str) -> N
     import win32pipe
     import win32security
 
-    # 只允许 SYSTEM + Administrators 连（Alpha 侧靠**权限**连不上也不该连：
+    # 允许谁连：
+    # - SYSTEM + Administrators（服务自己）
+    # - **Alpha 那个非管理员身份**（要显式给，否则连不上）
+    #   ⚠️ 2026-12-12 实测：不加这一项 ⇒ "拒绝访问" (CreateFile error 5)
+    #      —— 命名管道的 ACL 默认只给创建者与管理员。
+    # ⚠️ SDDL 里必须用 **SID**，不能用账号名：
+    #    `ConvertStringSecurityDescriptorToSecurityDescriptor` 遇到
+    #    `(A;;GA;;;MINGT\alpha-svc)` 会报 "参数错误"（error 87）。
+    #    ⚠️ SDDL 的一段是 "(A;;GA;;;<SID-or-Name>)" —— 分号**不能少**：
+    #    写成 "(A;;GA;;name)" 会被解析成三段（类型/权限/继承），
+    #    账号名落在"继承标志"的位置上 ⇒ 整条授权无效 ⇒ "拒绝访问"。
+    alpha_sid = _alpha_sid(alpha_account)
+    alpha_part = (f"(A;;GRGW;;;{alpha_sid})" if alpha_sid else "")
+    if alpha_account:
+        print(f"[ledger-service] pipe ACL includes {alpha_account}", flush=True)
+
     # 服务是给"有写权限的一方"用的；Alpha 走的是另一条受限路径）。
     sa = pywintypes.SECURITY_ATTRIBUTES()
     sd = win32security.ConvertStringSecurityDescriptorToSecurityDescriptor(
-        "D:(A;;GA;;;SY)(A;;GA;;;BA)",  # SYSTEM + Administrators
+        # ⚠️ 必须允许 **Alpha 那个身份**（alpha-svc）连——
+        #    否则它连不上 ⇒ 目标/预算操作全部失败。
+        #    ⚠️ 但**只给读/写这一个管道**的权限，
+        #    它仍然碰不到权威库本身（库的 ACL 是另一层）。
+        "D:(A;;GRGW;;;SY)(A;;GRGW;;;BA)" + alpha_part,
         win32security.SDDL_REVISION_1)
     sa.SECURITY_DESCRIPTOR = sd
 
@@ -356,14 +414,16 @@ def serve_forever_windows(pipe_name: str, *, goals_db: str, budget_db: str) -> N
         finally:
             win32file.CloseHandle(pipe)
 
-def serve(socket_path: str, *, goals_db: str, budget_db: str) -> None:
+def serve(socket_path: str, *, goals_db: str, budget_db: str,
+          account: str = '') -> None:
     """按平台选传输：Windows 用命名管道，其它用 AF_UNIX socket。
 
     ⚠️ 小白马上 Python **没有 AF_UNIX**（实测 3.14.3）⇒ 那里必须走命名管道。
     ⇒ `socket_path` 在 Windows 上被当作**管道名**（如 `\\\\.\\pipe\\ci-ledger`）。
     """
     if os.name == "nt":
-        serve_forever_windows(socket_path, goals_db=goals_db, budget_db=budget_db)
+        serve_forever_windows(socket_path, goals_db=goals_db, budget_db=budget_db,
+                              alpha_account=account)
     else:
         serve_unix(socket_path, goals_db=goals_db, budget_db=budget_db)
 

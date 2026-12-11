@@ -51,9 +51,20 @@ def test_goal_subcommand_allowlist_covers_the_read_and_write_set() -> None:
         assert sub not in allowed, f"{sub} 不该对外暴露"
 
 
-def test_budget_allowlist_is_read_only() -> None:
-    """预算侧对外只给只读报表。"""
-    assert ledger_service._BUDGET_SUBCOMMANDS == frozenset({"report", "calibration"})
+def test_budget_allowlist_boundary() -> None:
+    """预算侧对外开放什么——**边界在这里被锁住**。
+
+    ⚠️ 2026-12-12 改过一次：`reserve`/`settle`/`void`/`reap` **必须**开放。
+    理由：预算网关（`budget-gate` 插件）跑在 Alpha 进程里，但它**不能**直接写
+    权威账本（那是隔离的核心）⇒ 它的记账必须走服务。
+    ⇒ 而"能不能记"由**服务进程**判定（它持有账本、原子预留）。
+
+    但 **`set-limit` 仍然关闭**——Alpha 不能给自己放宽额度。
+    """
+    allowed = ledger_service._BUDGET_SUBCOMMANDS
+    assert {"report", "calibration", "reserve", "settle", "void", "reap"} <= allowed
+    assert "set-limit" not in allowed, "Alpha 不能改自己的额度上限"
+
 
 
 def test_dispatch_reuses_existing_cli_logic(tmp_path: Path) -> None:

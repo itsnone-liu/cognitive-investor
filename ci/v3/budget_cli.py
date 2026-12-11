@@ -253,6 +253,19 @@ def _cmd_set_limit(params: dict[str, Any]) -> int:
     return 0
 
 
+def _service_socket_path() -> str | None:
+    """账本服务的 socket 路径（没配就没有 ⇒ 走本地直连）。
+
+    ⚠️ 与 `goal_cli._service_socket_path()` 同源：
+    配了 ⇒ 请求转发给持有权威库的服务进程，
+    Alpha 就**不需要**（也做不到）直接打开 SQLite。
+    """
+    import os
+    path = os.environ.get("CI_LEDGER_SOCKET", "").strip()
+    return path or None
+
+
+
 _SUBCOMMANDS = {
     "reserve": _cmd_reserve,
     "settle": _cmd_settle,
@@ -272,6 +285,20 @@ def main(argv: list[str] | None = None) -> int:
     sub = argv[0]
     if sub not in _SUBCOMMANDS:
         return _fail(f"未知子命令: {sub}。可用：" + " / ".join(_SUBCOMMANDS))
+    # ⚠️ **服务模式**：配了 socket 就转发给服务进程。
+    #    R0.5 的隔离要求：Alpha 不得直接碰权威账本。
+    #    （Alpha 自己的预算记账 reserve/settle **不**对外开放——
+    #      那是网关插件自己的路径，见 ledger_service._BUDGET_SUBCOMMANDS。）
+    sock = _service_socket_path()
+    if sock:
+        try:
+            from ci.v3.ledger_service import LedgerClient
+            client = LedgerClient(sock)
+            out = client.budget(sub, argv[1:])
+        except Exception as exc:  # noqa: BLE001
+            return _fail(f"账本服务不可达: {exc}")
+        print(json.dumps(out, ensure_ascii=False))
+        return 0 if out.get("ok") else 2
     try:
         return _SUBCOMMANDS[sub]({"argv": argv[1:]})
     except (ValueError, TypeError) as exc:
