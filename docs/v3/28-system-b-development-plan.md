@@ -83,21 +83,26 @@ if not facts:
 | DSH 会话记录 token 用量 | ✅ `assistant/message.data.usage.{inputTokens,outputTokens,totalTokens}` | 解压 session.v4.jsonl.zstd 逐条查 |
 | CI V3 测试基线 | ✅ 275 passed | `python3 -m pytest tests/ -q` |
 | CI 目标库现状 | 6 目标（active 2 / blocked 1 / retired 3）、13 事件、5 任务 | `~/.dsh-v3/data/goals.db` |
-| 小白马（CI 宿主） | SSH 可达，但**未装 DSH**（`/usr/bin/dsh` 0.1.2-rc.1，无 profile） | `ssh root@100.93.62.110` |
+| 小白马 MINGT | ✅ DSH 0.2.1-rc.3，6 个 profile（ci/feishu/headless/pilot-*） | `ssh -i ~/.ssh/mingt_ed25519 mingt`（100.119.11.123） |
 
-### 1.4 一个必须说清的事实纠正
+### 1.4 三台机器的分工（2026-12-11 逐台核实）
 
-用户文档写"小白马已经运行在具有系统 A 的 DSH 环境中"——
-`docs/v3/16-system-a-onboarding.md` 标题是「MINGT（CI 宿主）已接入」，
-但实测 **CI 宿主机（100.93.62.110）上没有 DSH profile**：
-`/root/.dsh/profiles/` 不存在，`find / -maxdepth 3 -name '.dsh'` 无结果。
+| 机器 | 地址 | 角色 | DSH | CI V3 代码 |
+|---|---|---|---|---|
+| **小白马 MINGT** | 100.119.11.123（Windows, `dorgu`） | **Alpha 的 DSH 宿主** | ✅ 0.2.1-rc.3 | ✅ `D:\dsh\ci\cognitive-investor` |
+| 芒种 DESKTOP-N0HHQN3 | 100.84.28.40（Windows） | 体系 A 试点三臂 | ✅ | — |
+| 处暑 RainYun（本机） | 100.94.254.42 | 生产桥 + 体系 A 记忆 | ✅ 0.2.1-rc.3 | ✅ `/root/project/workspace/cognitive-investor` |
+| 汤圆 | 100.93.62.110 | CI 定时任务宿主（`ci-pre`/`ci-tail` 等 timer） | ❌ 无 DSH | ✅ `/opt/cognitive-investor` |
 
-实际接入体系 A 的是 **处暑（本机 RainYun-c438TDGn）** 的 feishu profile
-（`~/.dsh/profiles/feishu/cordis.patch.yml` 里挂着 `a1-recall` / `cognition-note` /
-`reflection-opportunity` 三个插件），以及**芒果**（Windows，`promote-system-a-mingt.py`）。
+小白马的 `ci` profile 里已经挂着体系 A 的 `a1-recall`——**它才是 Alpha 的
+DSH 宿主**。B1 就落在这里（`D:\dsh\ci\data\goals.db` 是目标库，
+`D:\dsh\ci\data\cognition.db` 是认知库）。
 
-⇒ **B1 的落地目标应是本机（处暑）feishu profile**，而不是小白马。
-小白马要做 B1，需要先装 DSH 0.2.1 profile（另立任务）。
+⚠️ **一处我自己查错过的记录**（保留下来避免下次重犯）：
+第一轮我 SSH 到 100.93.62.110 发现"没有 DSH"，据此写了"小白马未装 DSH"。
+那是**汤圆**（CI 定时任务宿主），不是小白马。小白马是 100.119.11.123，
+走 `~/.ssh/mingt_ed25519` + `dorgu` 账户，`~/.ssh/config` 里的 `mingt` 别名。
+⇒ **先查清机器分工再下结论**。
 
 ---
 
@@ -309,16 +314,75 @@ B1 阶段先让目标引用 CI 自有认知库；B3 再做统一。**不要在 B
 
 ---
 
-## 6. 本轮（第一轮）交付清单
+## 6. B1 交付清单与验收（2026-12-11 已完成）
 
-| # | 任务 | 验收 |
+| # | 任务 | 验收 | 证据 |
+|---|---|---|---|
+| 1 | 本计划文档 | ✅ | `docs/v3/28-system-b-development-plan.md` |
+| 2 | B1-T1 goals.py 增量 | ✅ | `revise`/`reparent`/WAL；16 条新测试 |
+| 3 | B1-T2 取消两处限制 | ✅ | 10 条新测试（含 2 条防回归锁） |
+| 4 | B1-T3 goal_cli.py | ✅ | 33 条新测试；CLI 实跑真库 |
+| 5 | B1-T4 goal-tools.js | ✅ | 21 条测试（含 5 条防回归锁） |
+| 6 | B1-T5 goal-inject.js | ✅ | 35 条测试 |
+| 7 | B1-T6 挂载 + 真实会话 | ✅ | 见下方"真实验收" |
+
+**测试**：CI 275 → **334 passed**；dsh-feishu goal-tools 21 + goal-inject 35 全绿。
+
+### 6.1 真实验收（小白马 MINGT，真实 headless 回合）
+
+不是"代码写完"，是**真实 Agent 回合里模型自己调了目标工具**：
+
+```
+[goal-inject] inject goals=2 chars=600 used_tokens=224        ← 目标注入生效
+[goal-tools] registered goal_search, goal_get, goal_propose,
+             goal_revise, goal_set_status                     ← 5 个工具注册成功
+request/header: config={provider: dashscope-tokenplan,
+                        model: deepseek-v4.1-flash-1017}      ← 订阅档路由
+assistant/message → tool-call goal_search {"query":"net_NAV_CAGR","limit":50}
+tool/result        → {"goals":[{"id":"gl_6c87e51109",...
+assistant/message → tool-call goal_get {"goal_id":"gl_6a6d3d43dc"}
+tool/result        → {"goal":{"id":"gl_6a6d3d43dc","status":"active",...
+assistant/message → "Goal id: `gl_6a6d3d43dc` — status: `active`."
+```
+
+`gl_6a6d3d43dc` 是 `D:\dsh\ci\data\goals.db` 里**真实存在的 active 目标**
+（尾盘异常放量过滤阈值的量化标定）。
+
+**反幻觉闸门实测**：让 Agent 用不存在的认知 id 建目标 →
+`无效目标：引用了不存在的认知 ['nd_definitely_not_real']——引用必须来自 A 的真实节点`。
+目标**建不起来**。
+
+### 6.2 部署位置
+
+- **小白马 MINGT**：`ci` profile（Alpha 的 DSH 宿主）+ `headless` profile（验收用）
+- **处暑本机**：feishu profile（生产桥）
+- 备份：`D:\dsh\backup\pre-systemb-20261211T081132`
+
+### 6.3 部署过程中发现并修掉的 4 个真实缺陷
+
+| 缺陷 | 症状 | 修法 |
 |---|---|---|
-| 1 | 本计划文档 | 已落地 |
-| 2 | B1-T1 goals.py 增量 | 单测通过 |
-| 3 | B1-T2 取消两处限制 | 单测通过 |
-| 4 | B1-T3 goal_cli.py | 单测通过 + CLI 实跑 |
-| 5 | B1-T4 goal-tools.js | node --test 通过 |
-| 6 | B1-T5 goal-inject.js | node --test 通过 |
-| 7 | B1-T6 挂载 + 真实会话 | 真实 DSH 会话里模型调了目标工具且落库 |
+| CLI 失败原因丢失 | 退出码 2 时原因在 **stdout**，插件只取 stderr ⇒ 模型只看到命令行回显 | `extractCliError()` 优先读 stdout 的 `ok:false.error` |
+| 按字符截断产出非法 JSON | `slice(0, maxChars)` 从 JSON 中间切 ⇒ "Bad control character in string literal" | `truncateResult()` 按结构裁剪，永远产出合法 JSON |
+| headless profile 无模型 | 默认 `deepseek-official` ⇒ `MISSING_CREDENTIAL` | 配 `dashscope-tokenplan` 订阅档路由 |
+| SCP 传中文 .ps1 弄坏字节 | Windows 上 UTF-8 被弄坏 ⇒ PowerShell 解析报错 | 运维脚本一律 ASCII-only |
 
-**不做**：B2 及以后；小白马装 DSH；目标数值设定（等用户正式设定）。
+### 6.4 本轮不做
+
+B2 及以后（周期运行、统一预算网关、A↔B 闭环、模拟投资、长期演化实验）；
+目标数值设定（等用户正式设定）。
+
+---
+
+## 7. 下一轮（B2）的入口
+
+B2 最难的一条是**统一资源预算**——现在的 `BudgetGateway` 只管 Python Runtime 内的
+模型调用，DSH 侧的 Agent/子 Agent/重试消耗**不在账上**。
+
+已探明的可行路径（供 B2 开工时直接用）：
+- DSH 会话日志里 `assistant/message.data.usage` 带
+  `{inputTokens, outputTokens, totalTokens}`（本机实测确认）；
+- `agent/request` waterfall 可用于调用前拦截（`dsh-agent-loop/lib/index.js:1191`）
+  ⇒ 可以在那里做**预留**，与 `BudgetGateway` 的两阶段记账对齐。
+
+⚠️ 但**不要在 B1 阶段就定死 B2 的做法**——先让 B1 跑几天，看真实消耗分布。
