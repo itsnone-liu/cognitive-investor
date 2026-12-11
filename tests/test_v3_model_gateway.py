@@ -132,6 +132,25 @@ def _fake_upstream() -> tuple[str, list[dict]]:
             n = int(self.headers.get("Content-Length", "0"))
             raw = self.rfile.read(n)
             seen.append({"headers": dict(self.headers), "body": json.loads(raw)})
+            if (json.loads(raw or b"{}").get("stream")):
+                # 流式：SSE（真实 provider 就是这样）
+                sse = (
+                    'data: {"id":"up-1","object":"chat.completion.chunk",'
+                    '"model":"glm-5.3","choices":[{"index":0,"delta":'
+                    '{"role":"assistant","content":"PONG"},"finish_reason":null}]}\n\n'
+                    'data: {"id":"up-1","object":"chat.completion.chunk",'
+                    '"model":"glm-5.3","choices":[{"index":0,"delta":{},'
+                    '"finish_reason":"stop"}],"usage":{"prompt_tokens":1234,'
+                    '"completion_tokens":56,"total_tokens":1290}}\n\n'
+                    "data: [DONE]\n\n"
+                )
+                body = sse.encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+                return
             payload = {
                 "id": "up-1", "object": "chat.completion", "created": 0,
                 "model": "glm-5.3",
@@ -291,3 +310,39 @@ def test_settlement_failure_is_visible_not_silent() -> None:
     # 不允许出现裸 except（会吞掉名字）
     assert "except Exception:" not in src, "裸 except 会让日志里的 exc 未定义"
     assert "except Exception as exc" in src
+
+
+def test_gateway_streams_sse_through(tmp_path: Path) -> None:
+    """流式请求必须**透传字节**（SSE），不能缓冲成 JSON。
+
+    ⇒ DSH 的 provider 适配器默认 `stream: true`；
+    网关若缓冲，客户端会报 "Stream ended without finish_reason"。
+    """
+    upstream, seen = _fake_upstream()
+    spec = tmp_path / "upstreams.yaml"
+    spec.write_text(
+        "providers:\n"
+        "  test-prov:\n"
+        f"    base_url: {upstream}\n"
+        "    api_key_env: TEST_GW_KEY\n",
+        encoding="utf-8")
+    os.environ["TEST_GW_KEY"] = "gateway-own-key"
+    try:
+        db = tmp_path / "budget.db"
+        gw = BudgetGateway(db)
+        gw.set_limit(_today(), 100_000)
+        port, stop = _start_gateway(spec, db)
+        try:
+            status, body = _post(port, {
+                "model": "test-prov",
+                "messages": [{"role": "user", "content": "hi"}],
+                "stream": True,
+            })
+            assert status == 200, body
+            text = body.decode("utf-8", "replace")
+            assert "data: " in text, f"应是 SSE 原文：{text[:200]}"
+            assert "finish_reason" in text, "SSE 里应含 finish_reason"
+        finally:
+            stop()
+    finally:
+        os.environ.pop("TEST_GW_KEY", None)

@@ -176,6 +176,37 @@ class _Handler(BaseHTTPRequestHandler):
             return
         self._send(404, {"error": {"message": "not found"}})
 
+    def _send_raw(self, status: int, ctype: str, body: bytes) -> None:
+        """把**原始字节**（SSE）透传。
+
+        ⚠️ 非流式的 `_send` 会把内容包成 JSON ⇒ SSE 会被破坏。
+        ⚠️ 必须带 Content-Length：Python 的 handler 默认用 chunked，
+        会多写一段结尾的 "0\r\n\r\n" ⇒ 客户端把 SSE 解析坏
+        （实测：pi-ai 报 "malformed server-sent event JSON"）。
+        """
+        self.send_response(status)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "no-cache")
+        self.end_headers()
+        self.wfile.write(body)
+        self.wfile.flush()
+
+    def _send_sse(self, status: int, content_type: str, body: bytes) -> None:
+        """把**原始字节**（SSE）透传给调用方。
+
+        ⚠️ 非流式的 `_send` 会把内容包成 JSON ⇒ SSE 会被破坏。
+        ⚠️ 必须给 `Content-Length`：否则 Python 的 handler 会用
+        chunked 分帧，而多一层 chunk 边界会让 SSE 解析器读到半个事件
+        （实测：pi-ai 报 "malformed server-sent event JSON"）。
+        """
+        self.send_response(status)
+        self.send_header("Content-Type", content_type)
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+        self.wfile.flush()
+
     def do_POST(self) -> None:           # noqa: N802
         if not self.path.rstrip("/").endswith("/chat/completions"):
             self._send(404, {"error": {"message": "not found"}})
@@ -200,6 +231,15 @@ class _Server(ThreadingHTTPServer):
     """带一点状态的 HTTP 服务（把网关需要的对象挂在实例上）。"""
 
     daemon_threads = True
+
+    def handle_error(self, request, client_address) -> None:
+        """⚠️ 默认实现**静默**吞掉异常 ⇒ 请求方只看到"连接被关闭"。
+
+        ⇒ 打印出来，否则排查时完全看不到原因（2026-12-12 踩到）。
+        """
+        import traceback
+        print("[model-gateway] request error:", flush=True)
+        traceback.print_exc()
 
     def __init__(self, addr, handler, *, upstreams, guard, budget_db, pool,
                  day_offset_hours: int = 8):
@@ -247,6 +287,10 @@ class _Server(ThreadingHTTPServer):
 
         # ② 转发（真 key 只在这里用）
         # ⚠️ 网关暴露给 Alpha 的模型名 → 真模型名（映射在**配置**里，不给 Alpha 看）。
+        if os.environ.get("CI_GW_DEBUG"):
+            print(f"[model-gateway] req keys={sorted(payload)} "
+                  f"stream={payload.get('stream')} model={payload.get('model')} "
+                  f"opts={payload.get('stream_options')}", flush=True)
         out_payload = dict(payload)
         out_payload["model"] = upstream.real_model(str(payload.get("model") or ""))
         body = json.dumps(out_payload).encode("utf-8")
@@ -256,20 +300,41 @@ class _Server(ThreadingHTTPServer):
                      "Authorization": f"Bearer {upstream.api_key}"})
         try:
             with urllib.request.urlopen(req, timeout=upstream.timeout_s) as resp:
-                raw = resp.read()
                 status = resp.status
+                ctype = resp.headers.get("Content-Type", "")
+                # ⚠️ **流式必须透传字节**，不能缓冲后转成 JSON
+                #    （DSH 的 provider 适配器默认 stream:true；
+                #     缓冲会让客户端判成 "Stream ended without finish_reason"）。
+                if "text/event-stream" in ctype or bool(payload.get("stream")):
+                    raw = resp.read()
+                    handler._send_sse(status, ctype or "text/event-stream", raw)
+                else:
+                    raw = resp.read()
+                    handler._send(status, _safe_json(raw))
         except urllib.error.HTTPError as exc:
-            raw = exc.read()
-            status = exc.code
+            # ⚠️ 上游报错**必须转回去**：不转的话客户端只看到
+            #    "连接被关闭"，排查时完全看不到上游说了什么
+            #    （2026-12-12 实测：DSH 报 "malformed server-sent event JSON"，
+            #      真因是上游 4xx，而网关把错误吞了）。
+            err_body = exc.read()
+            try:
+                detail = err_body.decode("utf-8", "replace")[:600]
+            except Exception:                   # noqa: BLE001
+                detail = repr(err_body)[:600]
+            print(f"[model-gateway] upstream {exc.code}: {detail}", flush=True)
+            handler._send(exc.code, {
+                "error": {"message": f"上游返回 {exc.code}: {detail}",
+                          "type": "upstream_error"}})
+            return
         except Exception as exc:                # noqa: BLE001
             handler._send(502, {"error": {"message": f"上游失败: {exc}"}})
             return
+
 
         # ③ 结算：把**上游返回的真实 usage** 记回账本。
         #    ⚠️ 这是网关那道闸门成立的前提——
         #    不结算 ⇒ 账本永远是 0 ⇒ 闸门形同虚设。
         self._settle(upstream, payload, raw)
-        handler._send(status, _safe_json(raw))
 
     def _settle(self, upstream, payload: dict, raw: bytes) -> None:
         """把上游返回的**真实 usage** 记进账本。
@@ -277,11 +342,7 @@ class _Server(ThreadingHTTPServer):
         ⚠️ 这是网关那道闸门成立的前提——
         不结算 ⇒ 账本永远是 0 ⇒ 闸门形同虚设。
         """
-        try:
-            data = json.loads(raw or b"{}")
-        except (ValueError, json.JSONDecodeError):
-            return
-        usage = data.get("usage") or {}
+        usage = _usage_of(raw)
         it = int(usage.get("prompt_tokens") or 0)
         ot = int(usage.get("completion_tokens") or 0)
         if it <= 0 and ot <= 0:
@@ -305,6 +366,41 @@ class _Server(ThreadingHTTPServer):
             #    （2026-12-12 实测踩过：写库失败被吞掉，
             #      账本一直是 0，而闸门看着"在工作"）。
             print(f"[model-gateway] 记账失败: {exc}", flush=True)
+
+
+def _usage_of(raw: bytes) -> dict:
+    """从上游响应里取出 usage。
+
+    ⚠️ 上游可能回**两种**东西：
+    - 非流式：普通 JSON，`{"usage": {...}}`
+    - 流式：SSE，最后一个 `data:` 事件里带 `usage`
+    ⇒ 两种都要认。
+    """
+    if not raw:
+        return {}
+    # ① 普通 JSON
+    try:
+        data = json.loads(raw)
+        if isinstance(data, dict) and isinstance(data.get("usage"), dict):
+            return data["usage"]
+    except (ValueError, json.JSONDecodeError):
+        pass
+    # ② SSE：找最后一个带 usage 的 data 事件
+    best: dict = {}
+    for block in raw.split(b"\n\n"):
+        for line in block.split(b"\n"):
+            if not line.startswith(b"data:"):
+                continue
+            payload = line[5:].strip()
+            if not payload or payload == b"[DONE]":
+                continue
+            try:
+                obj = json.loads(payload)
+            except (ValueError, json.JSONDecodeError):
+                continue
+            if isinstance(obj, dict) and isinstance(obj.get("usage"), dict):
+                best = obj["usage"]
+    return best
 
 
 def _safe_json(raw: bytes) -> dict:
