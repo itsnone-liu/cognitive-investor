@@ -84,8 +84,15 @@ def _run_cli(mod, sub: str, argv: list[str], *, db_env: dict[str, str]) -> dict[
         # ⚠️ **返回**错误而不是抛——服务端抛异常会打断这次请求，
         #    而客户端只认 JSON 回应。
         return {"ok": False, "error": f"未知子命令: {sub}"}
-    parse_fn, cmd_fn = entry
-    params = parse_fn(argv)
+    # ⚠️ 两个 CLI 的注册表形状**不一样**：
+    #   goal_cli  → {sub: (parse_fn, cmd_fn)}
+    #   budget_cli → {sub: cmd_fn}（自己解析 argv）
+    if isinstance(entry, tuple):
+        parse_fn, cmd_fn = entry
+        params = parse_fn(argv)
+    else:
+        cmd_fn = entry
+        params = {"argv": list(argv)}
     if "strict_root" in params:
         params["strict_root"] = "--strict-root" in argv
         argv = [a for a in argv if a != "--strict-root"]
@@ -172,28 +179,40 @@ class LedgerClient:
 
     def _call_windows(self, kind: str, sub: str, argv: list[str],
                       **kwargs: Any) -> dict[str, Any]:
+        """Windows 命名管道上的调用。
+
+        ⚠️ 小白马上 Python **没有 AF_UNIX** ⇒ 必须用 pywintypes 的文件 API
+        打开命名管道（`CreateFile`），再按"读一行 JSON / 写一行 JSON"通信。
+        """
+        import pywintypes
+        import win32file
+
         payload = {"kind": kind, "sub": sub, "argv": list(argv or []), "kwargs": kwargs}
+        line = (json.dumps(payload, ensure_ascii=False) + "\n").encode("utf-8")
         try:
-            with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
-                sock.settimeout(self.timeout_s)
-                sock.connect(self.sock_path)
-                # ⚠️ 换行分隔：一行一条 JSON，服务端按行读。
-                #    （服务端不能等"对端关闭连接"——客户端要等回应。）
-                sock.sendall(json.dumps(payload).encode("utf-8") + b"\n")
-                chunks = []
-                while True:
-                    buf = sock.recv(65536)
-                    if not buf:
-                        break
-                    chunks.append(buf)
-        except OSError as exc:
-            return {"ok": False, "error": f"账本服务不可达: {exc}"}
-        raw = b"".join(chunks)
+            handle = win32file.CreateFile(
+                self.sock_path,
+                win32file.GENERIC_READ | win32file.GENERIC_WRITE,
+                0, None, win32file.OPEN_EXISTING, 0, None)
+        except Exception as exc:  # noqa: BLE001
+            return {"ok": False, "error": f"管道连接失败: {exc}"}
         try:
-            return json.loads(raw.decode("utf-8"))
-        except json.JSONDecodeError:
-            return {"ok": False, "error": "账本服务返回了非 JSON",
-                    "raw": raw[:400].decode("utf-8", "replace")}
+            win32file.WriteFile(handle, line)
+            raw = b""
+            while b"\n" not in raw:
+                chunk = win32file.ReadFile(handle, 65536)[1]
+                if not chunk:
+                    break
+                raw += chunk
+            text = raw.split(b"\n", 1)[0].decode("utf-8", "replace")
+            try:
+                return json.loads(text)
+            except json.JSONDecodeError:
+                return {"ok": False, "error": f"坏回应: {text[:200]}"}
+        except Exception as exc:  # noqa: BLE001
+            return {"ok": False, "error": f"管道调用失败: {exc}"}
+        finally:
+            win32file.CloseHandle(handle)
 
     def goal(self, sub: str, argv: list[str] | None = None, **kwargs: Any) -> dict[str, Any]:
         return self.call("goal", sub, argv, **kwargs)
@@ -277,6 +296,29 @@ def _handle_request(req: dict[str, Any], *, goals_db: str, budget_db: str) -> di
         return {"ok": False, "error": f"服务端错误: {exc}"}
 
 
+def _serve_one_pipe(pipe, *, goals_db: str, budget_db: str) -> None:
+    """在已连接的命名管道上处理**一条**请求。
+
+    ⚠️ 协议与 AF_UNIX 那边一致：**换行分隔的 JSON**。
+    客户端发一行、等服务端回一行，然后各自关闭。
+    """
+    import win32file
+    buf = b""
+    while not buf.endswith(b"\n"):
+        chunk = win32file.ReadFile(pipe, 4096)[1]
+        if not chunk:
+            break
+        buf += chunk
+    text = buf.decode("utf-8", "replace").strip()
+    try:
+        req = json.loads(text)
+    except json.JSONDecodeError:
+        reply = {"ok": False, "error": "坏请求"}
+    else:
+        reply = _handle_request(req, goals_db=goals_db, budget_db=budget_db)
+    win32file.WriteFile(pipe, (json.dumps(reply, ensure_ascii=False) + "\n").encode("utf-8"))
+
+
 def serve_forever_windows(pipe_name: str, *, goals_db: str, budget_db: str) -> None:
     """Windows 上的服务进程（命名管道）。
 
@@ -288,16 +330,31 @@ def serve_forever_windows(pipe_name: str, *, goals_db: str, budget_db: str) -> N
     ⚠️ pywin32 在小白马上可用（实测）。
     """
     import pywintypes
+    import win32file
     import win32pipe
     import win32security
 
-    # 只允许"当前用户 + Alpha 身份"连
+    # 只允许 SYSTEM + Administrators 连（Alpha 侧靠**权限**连不上也不该连：
+    # 服务是给"有写权限的一方"用的；Alpha 走的是另一条受限路径）。
     sa = pywintypes.SECURITY_ATTRIBUTES()
     sd = win32security.ConvertStringSecurityDescriptorToSecurityDescriptor(
         "D:(A;;GA;;;SY)(A;;GA;;;BA)",  # SYSTEM + Administrators
         win32security.SDDL_REVISION_1)
     sa.SECURITY_DESCRIPTOR = sd
 
+    while True:
+        pipe = win32pipe.CreateNamedPipe(
+            pipe_name,
+            win32pipe.PIPE_ACCESS_DUPLEX,
+            win32pipe.PIPE_TYPE_MESSAGE | win32pipe.PIPE_READMODE_MESSAGE
+            | win32pipe.PIPE_WAIT,
+            1,                      # max_instances=1 ⇒ 一次一个客户端
+            65536, 65536, 0, sa)
+        try:
+            win32pipe.ConnectNamedPipe(pipe, None)
+            _serve_one_pipe(pipe, goals_db=goals_db, budget_db=budget_db)
+        finally:
+            win32file.CloseHandle(pipe)
 
 def serve(socket_path: str, *, goals_db: str, budget_db: str) -> None:
     """按平台选传输：Windows 用命名管道，其它用 AF_UNIX socket。
