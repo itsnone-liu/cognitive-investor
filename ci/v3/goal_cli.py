@@ -233,6 +233,25 @@ def _build_store(*, strict_root: bool = False,
 
 # ——— JSON 输出工具 ———
 
+def _ensure_utf8_stdout() -> None:
+    """把 stdout/stderr 设成 UTF-8。
+
+    ## 为什么（2026-12-12 由 Alpha 自己发现并报上来）
+
+    Windows 控制台默认 GBK ⇒ 目标文本里只要有一个 U+2212（−）
+    或 emoji，`json.dumps(..., ensure_ascii=False)` 写出去就抛
+    `UnicodeEncodeError` ⇒ **整个目标工具报错**，
+    而不是"某一个字符显示不出来"。
+
+    ⇒ 在输出**之前**统一改成 UTF-8（errors="replace" 兜底）。
+    """
+    for stream in (sys.stdout, sys.stderr):
+        try:
+            stream.reconfigure(encoding="utf-8", errors="replace")
+        except Exception:                    # noqa: BLE001
+            pass
+
+
 def _ok(data: dict[str, Any]) -> None:
     """输出成功 JSON 到 stdout。"""
     data["ok"] = True
@@ -722,6 +741,10 @@ def main(argv: list[str] | None = None) -> int:
     """
     if argv is None:
         argv = sys.argv[1:]
+
+    # ⚠️ 先把 stdout/stderr 换成 UTF-8（Windows 控制台默认 GBK，
+    #    目标文本里出现 U+2212 之类的字符就会让整个命令报错）。
+    _ensure_utf8_stdout()
 
     # ⚠️ 全局开关：--strict-root 让"权威根目标读不到"变成显式失败。
     #    Alpha 正式自主运行必须用它（读不到根目标就不该自主行动）；

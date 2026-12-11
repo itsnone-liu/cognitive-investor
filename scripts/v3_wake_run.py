@@ -307,6 +307,13 @@ def main(argv: list[str] | None = None) -> int:
         #    用 token 放（take_over 保留了 token）。
         gate.release(token)
 
+    # ⚠️ Windows 控制台默认 GBK ⇒ 打印模型输出里的中文/符号会抛
+    #    UnicodeEncodeError，**把一次成功的回合变成失败**（2026-12-12 实测）。
+    try:
+        sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+        sys.stderr.reconfigure(encoding="utf-8", errors="replace")
+    except Exception:                        # noqa: BLE001
+        pass
     print(json.dumps({"woke": True, "round": result}, ensure_ascii=False, indent=2))
     return 0 if result["rc"] == 0 else 1
 
