@@ -1,0 +1,112 @@
+# 模拟交易规则（唯一权威来源）——2026-12-12
+#
+# ## 为什么有这份文件
+#
+# 用户 2026-12-12 的决定：
+# > 最终以部署环境中的 `v3.yaml` 及其明确引用的受保护交易规则配置为唯一权威来源。
+# > 可以独立设置一份 `trading-policy.yaml`，由用户管理，`v3.yaml` 引用。
+# > 但这不是要求重新设计交易规则。先逐项核实当前实际执行的规则，
+# > 将已有数值完整迁移过去。
+#
+# ⇒ **本文所有数值都是从当前代码里"实际被执行"的地方抄来的**，
+#   每条都标了出处。**没有重新设计任何规则。**
+#
+# ## 关键：三条"看起来是规则、其实没被执行"的配置
+#
+# ⚠️ 逐项核实（脚本 `scripts/r0_5_trading_rules.py`）发现：
+#   `max_orders_per_stage` / `stage_token_ttl_minutes` / `probe.*`
+#   **只存在于 `ci/v3/workspace.py` 的 DEFAULT_CONFIG 里，没有任何执行点读取它们。**
+#   ⇒ 本文件把它们标为 `enforced: false`——
+#     **保留原值不删**（用户要求"完整迁移"），但明确标注它们当前不生效。
+#   ⇒ 不擅自把它们变成生效规则（那是"重新设计交易规则"，超出本轮授权）。
+#
+# ## 三个层次不要混
+#
+#   ① 本文件（trading-policy.yaml）= **用户维护的权威规则**（受保护、只读）
+#   ② `ci/v3/workspace.py` DEFAULT_CONFIG = **初始化模板**（不是运行时权威）
+#   ③ `ci/config.py` BrokerConfig = **代码默认值**（`config.py:64-81`）
+#
+#   ② 与 ③ 目前**数值一致**（已逐项核对）⇒ 迁移无差异。
+#   运行时真正强制执行的是 ③ 与 `ci/broker/paper.py` 里的常量。
+#
+# ⚠️ 本轮**不改动任何交易行为**——只是把"规则写在哪、谁说了算"理清。
+#   原有模拟投资规则与盘中三次决策机会全部保持不变。
+
+# ── 模拟账户 ────────────────────────────────────────────────────
+account:
+  id: "alpha"                       # workspace.py:53
+  name: "投资研究员 Alpha"
+
+# ── ① 盘中下单时间窗（paper broker 强制执行）────────────────────
+# ⚠️ 这是"盘中三次决策机会"的落地：三个通道各自有提交窗口。
+windows:
+  open:                              # 开盘通道（集合竞价前）
+    cutoff: "09:25"                  # paper.py:159  OPEN_CUTOFF
+  pm_open:                           # 午盘通道
+    start: "11:25"                  # paper.py:161  PM_OPEN_START
+    cutoff: "12:55"                 # paper.py:162  PM_OPEN_CUTOFF
+  close:                             # 尾盘通道
+    start: "14:45"                  # paper.py:166  CLOSE_START
+    cutoff: "14:56"                 # paper.py:167  CLOSE_CUTOFF
+  # 成交时点（paper.py:242-260 的执行顺序注释）
+  execution_order: "pm_open 13:05 < close 15:12 < open 18:30"
+
+# ── ② 订单与仓位限制（BrokerConfig，代码默认值）──────────────────
+broker:
+  initial_cash: 1000000              # config.py:65
+  max_position_pct: 0.15            # config.py:66
+  max_gross_pct: 0.80               # config.py:67
+  commission_rate: 0.00025          # config.py:68
+  min_commission: 5.0               # config.py:69
+  stamp_duty_sell: 0.0005           # config.py:70
+  transfer_fee: 0.00001             # config.py:71
+  slippage_bps: 5.0                 # config.py:72
+  lot_size: 100                     # config.py:73
+  price_limit_pct_main: 0.10        # config.py:74
+  price_limit_pct_star: 0.20        # config.py:75
+  price_limit_pct_gem: 0.20         # config.py:76
+  price_limit_pct_bj: 0.30          # config.py:77
+  drawdown_review_pct: 0.10         # config.py:78
+  drawdown_block_pct: 0.15          # config.py:79
+
+# ── ③ V3 交易窗口映射（DEFAULT_CONFIG）──────────────────────────
+# ⚠️ enforced: false —— "stages" 是映射表；真正被强制的是 ① 的时间窗。
+stages:
+  pre_market: "open"
+  noon: "pm_open"
+  tail: "close"
+  enforced: false
+
+# ── ④ 阶段订单上限（**当前没有执行点**）─────────────────────────
+# ⚠️ 原样保留（用户要求"完整迁移"），但**当前不生效**。
+#    原始位置：ci/v3/workspace.py:51
+stage_limits:
+  # 挂太久未成交的订单自动作废（paper.py:25 MAX_CARRY_DAYS）——**有执行点**
+  max_carry_days: 5
+  # 下面两个来自 workspace.py DEFAULT_CONFIG，**目前没有任何代码读取**（见 note）
+  max_orders_per_stage: 3
+  stage_token_ttl_minutes: 30
+  enforced: false
+  note: >-
+    `max_carry_days` 由 paper broker 强制（paper.py:301,318）。
+    `max_orders_per_stage` 与 `stage_token_ttl_minutes` 原本只在
+    ci/v3/workspace.py 的 DEFAULT_CONFIG 里，逐项核实（grep 全仓）后确认
+    **没有别的执行点读取它们** —— 也就是说改这两个数目前不会改变任何行为。
+    阶段令牌服务 ci/v3/stage_token.py 有独立的 `ttl_minutes` 参数（:92），
+    默认值由调用方传入，不读本配置。
+    ⇒ 本轮不擅自把它们变成生效规则。
+
+# ── ⑤ 探针账户限制（**当前没有执行点**）─────────────────────────
+probe:
+  account: "alpha-probe"
+  max_nav_pct_per_order: 0.01
+  max_nav_pct_total: 0.05
+  min_lots: 1
+  enforced: false
+  note: >-
+    原样保留（原始位置 ci/v3/workspace.py:53）。
+
+# ── ⑥ 影子账户（对照用，与实盘模拟账户隔离）─────────────────────
+shadow:
+  account: "alpha-shadow"
+  initial_cash: 1000000
