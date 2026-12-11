@@ -54,6 +54,51 @@ from ci.v3.budget import BudgetGateway
 DEFAULT_POOL = "default"
 
 
+def load_root_goal(config_path: str | Path | None = None) -> dict[str, Any] | None:
+    """读**权威根目标**。
+
+    ## 来源：v3.yaml 的 `root_goal` 段
+
+    这与 `goal_cli._load_root_goal()` 是同一个来源——**单一事实源**。
+    （不许另存一份 JSON 根目标：两份会漂移，而根目标错了，
+    Agent 会朝错误的方向自主投入资源，且这个错误无法被察觉。）
+
+    读不到 ⇒ 返回 None ⇒ 上层**拒绝唤醒**（strictRoot 语义：
+    不允许静默套用内置默认值）。
+
+    ⚠️ 这个文件被标成只读（0444）——那是**保护**不是障碍，
+    我们只读不写。
+    """
+    if config_path is None:
+        base = Path(os.environ.get("DSH_V3_ROOT", Path.home() / ".dsh-v3"))
+        config_path = base / "config" / "v3.yaml"
+    p = Path(config_path)
+    if not p.exists():
+        return None
+    try:
+        import yaml
+        cfg = yaml.safe_load(p.read_text(encoding="utf-8")) or {}
+    except Exception:                       # noqa: BLE001
+        return None
+    if not isinstance(cfg, dict):
+        return None
+    root = cfg.get("root_goal")
+    if isinstance(root, dict) and root.get("id"):
+        return dict(root)
+    return None
+
+
+def load_root_goal_from_v3_config(root: dict[str, Any] | None = None) -> dict[str, Any] | None:
+    """`load_root_goal` 的显式入口（供 CLI/脚本用）。
+
+    ⚠️ 保留这个包装是为了让"读不到根目标"这件事只有一个地方判断，
+    避免各处自己写一份读法然后各自漏掉 fallback。
+    """
+    if root is not None:
+        return root
+    return load_root_goal(None)
+
+
 @dataclass
 class WakeDecision:
     """一次唤醒前置检查的结果。
@@ -247,9 +292,13 @@ class WakeGate:
 
     def __init__(self, *, goals_db: str | Path, budget_db: str | Path,
                  lock_path: str | Path, root_goal: dict[str, Any] | None,
-                 pool: str = DEFAULT_POOL) -> None:
+                 pool: str = DEFAULT_POOL,
+                 root_goal_config: str | Path | None = None) -> None:
         self.goals_db = Path(goals_db)
         self.budget_db = Path(budget_db)
+        # 根目标没显式给 ⇒ 从 v3.yaml 读（单一事实源）。
+        if root_goal is None and root_goal_config is not None:
+            root_goal = load_root_goal(root_goal_config)
         self.root_goal = root_goal
         self.pool = pool
         self.lock = _RunLock(Path(lock_path))

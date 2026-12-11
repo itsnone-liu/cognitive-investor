@@ -331,3 +331,57 @@ def test_cli_status(env: dict) -> None:
     assert code == 0
     assert out["running"] is False
     assert out["budget"]["day"] == DAY
+
+
+# ── 根目标来源：v3.yaml（单一事实源） ──────────────────────────
+
+def test_root_goal_comes_from_v3_yaml(tmp_path: Path, monkeypatch) -> None:
+    """⚠️ 根目标的来源是 **v3.yaml 的 root_goal 段**。
+
+    回归测试（2026-12-12 小白马实测踩到）：
+    运行器在"没给 --root-goal-file"时直接把 root_goal 传成 None，
+    于是 v3.yaml 的加载器**根本没被调用** ⇒ 明明有权威根目标，
+    唤醒却被拒（"根目标缺失"）。
+    """
+    from ci.v3.wake import load_root_goal
+
+    cfg_dir = tmp_path / "config"
+    cfg_dir.mkdir()
+    (cfg_dir / "v3.yaml").write_text(
+        "root_goal:\n"
+        "  id: improve_long_term_net_return\n"
+        "  metric: net_NAV_CAGR\n"
+        "  aspiration: null\n"
+        "  account: alpha\n",
+        encoding="utf-8")
+    monkeypatch.setenv("DSH_V3_ROOT", str(tmp_path))
+    got = load_root_goal(None)
+    assert got is not None, "v3.yaml 里的根目标必须能读到"
+    assert got["id"] == "improve_long_term_net_return"
+
+
+def test_wake_run_reads_root_goal_without_explicit_file(tmp_path: Path,
+                                                       monkeypatch) -> None:
+    """回归：运行器不给 --root-goal-file 时也要读到 v3.yaml 的根目标。"""
+    cfg_dir = tmp_path / "config"
+    cfg_dir.mkdir()
+    (cfg_dir / "v3.yaml").write_text(
+        "root_goal:\n  id: improve_long_term_net_return\n  metric: net_NAV_CAGR\n",
+        encoding="utf-8")
+    monkeypatch.setenv("DSH_V3_ROOT", str(tmp_path))
+
+    budget = tmp_path / "budget.db"
+    gw = BudgetGateway(budget)
+    gw.set_limit(DAY, 1_000_000)
+
+    p = subprocess.run(
+        [sys.executable, "scripts/v3_wake_run.py", "--dry-run",
+         "--goals-db", str(tmp_path / "goals.db"),
+         "--budget-db", str(budget),
+         "--lock-path", str(tmp_path / "run.lock"),
+         "--day", DAY],
+        cwd=REPO, capture_output=True, text=True, timeout=90,
+    )
+    out = json.loads(p.stdout.strip().splitlines()[0])
+    assert out["woke"] is True, f"应能唤醒：{p.stdout}{p.stderr}"
+    assert out["root_goal_id"] == "improve_long_term_net_return"

@@ -27,7 +27,7 @@ import sys
 from pathlib import Path
 from typing import Any
 
-from ci.v3.wake import WakeDecision, WakeGate, _RunLock
+from ci.v3.wake import WakeDecision, WakeGate, _RunLock, load_root_goal
 
 
 def _ok(data: dict[str, Any]) -> int:
@@ -49,25 +49,24 @@ def _fail(message: str, detail: dict[str, Any] | None = None) -> int:
 def _load_root_goal(path: str | None) -> dict[str, Any] | None:
     """读权威根目标。
 
+    默认来源是 **v3.yaml 的 `root_goal` 段**（与 `goal_cli` 同一来源，
+    单一事实源）。`--root-goal-file` 可以指向别的文件（测试用）。
+
     ⚠️ 读不到就返回 None ⇒ 上层拒绝唤醒（strictRoot 语义）。
     不静默套用默认值——那会让 Agent 朝一个**不是用户设的**目标投入资源。
     """
-    if not path:
-        return None
-    p = Path(path)
-    if not p.exists():
-        return None
-    try:
-        raw = p.read_text(encoding="utf-8")
-    except OSError:
-        return None
-    try:
-        data = json.loads(raw)
-    except json.JSONDecodeError:
-        return None
-    if isinstance(data, dict) and "root_goal" in data:
-        data = data["root_goal"]
-    return data if isinstance(data, dict) else None
+    if path:
+        p = Path(path)
+        if not p.exists():
+            return None
+        try:
+            data = json.loads(p.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            return None
+        if isinstance(data, dict) and "root_goal" in data:
+            data = data["root_goal"]
+        return data if isinstance(data, dict) else None
+    return load_root_goal(None)
 
 
 def _cmd_check(args: argparse.Namespace) -> int:

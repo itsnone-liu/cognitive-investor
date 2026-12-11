@@ -1,0 +1,275 @@
+#!/usr/bin/env python3
+"""自主唤醒的**运行器**：给 Alpha 一次活动机会（系统 B · B2-3）。
+
+## 它做什么
+
+    检查（根目标/预算/不重复启动）
+      → 起一次 alpha 回合（DSH headless，独立进程）
+      → 等它结束
+      → 放锁
+
+## 它**不**做什么（用户 2026-12-12 的要求）
+
+- **不预选目标**：唤醒提示里不出现"该研究什么"。
+- **不强制分解**：不调 decompose、不塞任务清单。
+- **不打断正在进行的回合**：上一轮还在跑 ⇒ 直接跳过这次唤醒。
+- **不设额度**：只读当日额度；额度由 `ensure_day()` 按配置建。
+
+## 唤醒提示有多短
+
+提示只回答一个问题："你现在有机会自主活动，要做什么？"
+**不告诉它研究什么**——那是 Alpha 自己该决定的事。
+（用户原话："现在最重要的是让 Alpha 第一次真正自主地开始工作。
+我们应该观察它自然会选择做什么，而不是通过唤醒提示词提前告诉它应该研究什么。"）
+
+## 用法
+
+    python3 scripts/v3_wake_run.py --dry-run          # 只跑检查，不起回合
+    python3 scripts/v3_wake_run.py                    # 跑一次
+    python3 scripts/v3_wake_run.py --status            # 看状态，不唤醒
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import subprocess
+import sys
+import time
+from pathlib import Path
+from typing import Any
+
+ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT))
+
+from ci.v3.wake import WakeGate, load_root_goal       # noqa: E402
+
+# ── 唤醒提示 ──────────────────────────────────────────────────
+#
+# ⚠️ 刻意写得很短、很中性。
+#   它只说"你有机会自主活动"，**不列方向、不列候选目标**。
+#   方向由 Alpha 自己从根目标 + 当前目标体系 + 认知里去找。
+#
+# 不写"请检查是否有值得做的事"这类措辞——那是在暗示它做判断题；
+# 我们要的是它**自己**判断，而不是回答我们的判断题。
+WAKE_PROMPT = (
+    "这是一次自主活动机会。\n"
+    "你现在可以自己决定要不要做事、做什么——继续推进已有的方向、"
+    "探索新的方向、或者什么都不做。\n"
+    "没有需要你完成的任务清单；目标体系里也没有为你选好的活。\n"
+    "如果决定做事，就用你手上的工具真去做；如果觉得现在不值得投入，"
+    "直接说明理由并结束。"
+)
+
+DEFAULT_LOCK = Path.home() / ".dsh-v3" / "run" / "alpha-wake.lock"
+
+
+def _default_db() -> tuple[Path, Path, Path]:
+    """默认的三个路径（小白马部署时的布局）。"""
+    root = Path(os.environ.get("DSH_V3_ROOT", Path.home() / ".dsh-v3"))
+    return (root / "data" / "goals.db",
+            root / "data" / "budget.db",
+            root / "run" / "alpha-wake.lock")
+
+
+def _load_env_file(path: str) -> dict[str, str]:
+    """从 env 文件里加载模型凭据。
+
+    ⚠️ 只取**看起来像凭据**的键（KEY / TOKEN / SECRET / BASE_URL）——
+    那个文件里还有别的运维配置，全量塞进环境会给子进程带来意外。
+    """
+    out: dict[str, str] = {}
+    p = Path(path)
+    if not p.exists():
+        return out
+    try:
+        lines = p.read_text(encoding="utf-8", errors="replace").splitlines()
+    except OSError:
+        return out
+    for line in lines:
+        line = line.strip()
+        if not line or line.startswith("#"):
+            continue
+        i = line.find("=")
+        if i <= 0:
+            continue
+        key = line[:i].strip()
+        value = line[i + 1:].strip().strip('"').strip("'")
+        if not value:
+            continue
+        upper = key.upper()
+        if any(tag in upper for tag in ("KEY", "TOKEN", "SECRET", "BASE_URL")):
+            out[key] = value
+    return out
+
+
+def _load_root_goal(path: str) -> dict[str, Any] | None:
+    """读权威根目标（读不到 ⇒ None ⇒ 拒绝唤醒）。
+
+    默认来源是 **v3.yaml 的 `root_goal` 段**——与 `goal_cli` 同一来源，
+    单一事实源。`--root-goal-file` 可以指向别的文件（测试用）。
+    """
+    if not path:
+        return load_root_goal(None)
+    p = Path(path)
+    if not p.exists():
+        return None
+    try:
+        data = json.loads(p.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return None
+    if isinstance(data, dict) and "root_goal" in data:
+        data = data["root_goal"]
+    return data if isinstance(data, dict) else None
+
+
+def _budget_day(offset_hours: int) -> str:
+    """账本日（本地日历日，与 budget-gate 的 dayOffsetHours 一致）。"""
+    from datetime import datetime, timedelta, timezone
+    now = datetime.now(timezone.utc) + timedelta(hours=offset_hours)
+    return now.strftime("%Y-%m-%d")
+
+
+def _run_round(cmd: list[str], *, cwd: str | None, env: dict[str, str],
+               timeout: int, log_path: Path) -> dict[str, Any]:
+    """跑一次 alpha 回合，输出落文件。"""
+    started = time.time()
+    try:
+        proc = subprocess.run(cmd, cwd=cwd, env=env, timeout=timeout,
+                              capture_output=True)
+        out = (proc.stdout or b"").decode("utf-8", "replace")
+        err = (proc.stderr or b"").decode("utf-8", "replace")
+        rc = proc.returncode
+        timed_out = False
+    except subprocess.TimeoutExpired as exc:
+        out = (exc.stdout or b"").decode("utf-8", "replace") if exc.stdout else ""
+        err = (exc.stderr or b"").decode("utf-8", "replace") if exc.stderr else ""
+        rc = -1
+        timed_out = True
+    elapsed = time.time() - started
+    try:
+        log_path.parent.mkdir(parents=True, exist_ok=True)
+        log_path.write_text(
+            f"=== started {started} ===\nrc={rc} elapsed={elapsed:.0f}s\n"
+            f"--- stdout ---\n{out}\n--- stderr ---\n{err}\n",
+            encoding="utf-8")
+    except OSError:
+        pass
+    return {"rc": rc, "elapsed_s": round(elapsed), "timed_out": timed_out,
+            "log": str(log_path), "stdout_tail": out[-2000:]}
+
+
+def main(argv: list[str] | None = None) -> int:
+    ap = argparse.ArgumentParser(description="自主唤醒运行器（B2-3）")
+    ap.add_argument("--dry-run", action="store_true", help="只跑检查，不起回合")
+    ap.add_argument("--status", action="store_true", help="看状态，不唤醒")
+    ap.add_argument("--goals-db", default="")
+    ap.add_argument("--budget-db", default="")
+    ap.add_argument("--lock-path", default="")
+    ap.add_argument("--root-goal-file", default="")
+    ap.add_argument("--pool", default="default")
+    ap.add_argument("--day", default="")
+    ap.add_argument("--day-offset-hours", type=int, default=8)
+    ap.add_argument("--dsh-bin", default="")
+    ap.add_argument("--node-dir", default="",
+                    help="node 所在目录（dsh.CMD 是调 node 的 batch shim）")
+    ap.add_argument("--dsh-home", default="",
+                    help="DSH_HOME（profile 目录在 DSH_HOME\\profiles\\<name> 下）")
+    ap.add_argument("--env-file", default="",
+                    help="模型凭据所在的 env 文件（只加载 KEY/TOKEN/SECRET/BASE_URL）")
+    ap.add_argument("--profile", default="alpha")
+    ap.add_argument("--cwd", default="")
+    ap.add_argument("--timeout", type=int, default=3600)
+    ap.add_argument("--log", default="")
+    ap.add_argument("--release-token", default="",
+                    help="只放锁不唤醒（配合 --status 用）")
+    args = ap.parse_args(argv)
+
+    goals_db, budget_db, lock_path = _default_db()
+    goals_db = Path(args.goals_db or goals_db)
+    budget_db = Path(args.budget_db or budget_db)
+    lock_path = Path(args.lock_path or lock_path)
+
+    if args.status:
+        from ci.v3.wake import _RunLock
+        lock = _RunLock(lock_path)
+        owner = lock.owner()
+        out: dict[str, Any] = {"running": owner is not None, "owner": owner}
+        try:
+            from ci.v3.budget import BudgetGateway
+            gw = BudgetGateway(budget_db)
+            day = args.day or _budget_day(args.day_offset_hours)
+            spent, held = gw.used(day, args.pool)
+            out["budget"] = {"day": day, "pool": args.pool,
+                             "limit": gw.limit(day, args.pool),
+                             "spent": spent, "held": held}
+        except Exception as exc:                       # noqa: BLE001
+            out["budget_error"] = str(exc)
+        print(json.dumps(out, ensure_ascii=False, indent=2))
+        return 0
+
+    if args.release_token:
+        from ci.v3.wake import _RunLock
+        _RunLock(lock_path).release(args.release_token)
+        print(json.dumps({"released": True}, ensure_ascii=False))
+        return 0
+
+    # ── 1. 前置检查 ──────────────────────────────────────────
+    gate = WakeGate(
+        goals_db=goals_db, budget_db=budget_db, lock_path=lock_path,
+        root_goal=_load_root_goal(args.root_goal_file),
+        pool=args.pool,
+    )
+    day = args.day or _budget_day(args.day_offset_hours)
+    decision = gate.check(day=day)
+    if not decision.ok:
+        print(json.dumps({"woke": False, "reason": decision.reason,
+                          "detail": decision.detail},
+                         ensure_ascii=False, indent=2))
+        return 3      # 3 = "本次不唤醒"（不是错误）
+
+    token = decision.detail.get("token")
+    print(json.dumps({"woke": True, "reason": decision.reason,
+                      "root_goal_id": decision.root_goal_id,
+                      "budget": {k: decision.detail.get(k) for k in
+                                 ("day", "pool", "limit", "spent", "held", "remaining")}},
+                     ensure_ascii=False))
+
+    if args.dry_run:
+        gate.release(token)
+        print(json.dumps({"dry_run": True}, ensure_ascii=False))
+        return 0
+
+    # ── 2. 起一次 alpha 回合 ────────────────────────────────
+    dsh_bin = args.dsh_bin or "dsh"
+    cmd = [dsh_bin, "--profile", args.profile, WAKE_PROMPT]
+    env = {**os.environ}
+    # ⚠️ `dsh.CMD` 是个 batch shim，里面调 `node` ⇒ node 必须在 PATH 上。
+    #    小白马上 node 在 D:\dsh\node（小白马部署脚本会把它加进 PATH，
+    #    但从 SSH 直接起的进程没有那个环境）。
+    if args.node_dir and args.node_dir.lower() not in env.get("PATH", "").lower():
+        env["PATH"] = args.node_dir + os.pathsep + env.get("PATH", "")
+    # ⚠️ DSH_HOME 必须显式传：profile 目录在 DSH_HOME\profiles\<name> 下。
+    #    不设的话 DSH 用 ~/.dsh ⇒ 找不到 alpha profile
+    #    （实测报 "profile \"alpha\" does not exist"）。
+    if args.dsh_home:
+        env["DSH_HOME"] = args.dsh_home
+    # ⚠️ 模型凭据在共享 env 文件里（小白马：D:\dsh\env\bridge.env）。
+    #    不加载 ⇒ DSH 报 MISSING_CREDENTIAL（llm-deepseek: no API key）。
+    #    只加载**白名单前缀**的键，不把整个文件塞进环境。
+    if args.env_file:
+        env.update(_load_env_file(args.env_file))
+    log_path = Path(args.log or (lock_path.parent / "wake-last.log"))
+    try:
+        result = _run_round(cmd, cwd=args.cwd or None, env=env,
+                            timeout=args.timeout, log_path=log_path)
+    finally:
+        # ⚠️ 无论回合成功失败都要放锁——否则下一次唤醒会被自己的残留锁挡住。
+        gate.release(token)
+
+    print(json.dumps({"woke": True, "round": result}, ensure_ascii=False, indent=2))
+    return 0 if result["rc"] == 0 else 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
