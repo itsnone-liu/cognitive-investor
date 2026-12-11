@@ -229,6 +229,31 @@ readable  read  D:\dsh\env\bridge.env
    ⚠️ 该账户无交互登录权（`New-LocalUser` 默认），只够跑计划任务。
 
 
+### 2.4 步骤 3：账本受限服务（已落地并实测通过）
+
+**形态**：独立服务进程持有权威库，Alpha 经**命名管道**调用。
+
+实测（小白马，服务端返回的是 Alpha **真实提出的目标**，带完整认知引用）：
+
+    goal list: {'goals': [{'id': 'gl_845664af9d', ...
+                'cognition_refs': ['nd_1d3632dcb9d8'] ...}], 'ok': True}
+    budget report: {'day': '2026-12-12', 'pools': {}, 'models': {}, 'ok': True}
+
+**关键设计**：
+- `CI_LEDGER_SOCKET` 环境变量存在 ⇒ `goal_cli`/`budget_cli` **转发给服务**，
+  不碰文件、不开库 ⇒ **插件一行不用改**。
+- 服务端**复用现有 CLI 的 parse/cmd**（不重写业务规则），
+  白名单之外拒绝（`reserve`/`settle` 不对外）。
+- Windows 上必须用命名管道（小白马的 Python **没有 AF_UNIX**，实测 3.14.3），
+  命名管道还能按 ACL 限定谁能连。
+
+**途中修掉的四个 bug**（都是实测撞出来的）：
+1. `serve_forever_windows` 只建了安全描述符、**没建管道也没进循环** ⇒ 进程秒退。
+2. `win32file.ReadFile` 返回 `(err, data)` ⇒ 要取 `[1]` 不是 `[0]`。
+3. 计划的 `Arguments` 里把 python 路径写了两遍 ⇒ python 把 exe 路径当脚本参数 ⇒ 退出码 1。
+4. `_run_cli` 假设所有 CLI 的 `_SUBCOMMANDS` 都是 `(parse, cmd)` 对，
+   但 `budget_cli` 是**纯函数表** ⇒ "cannot unpack non-iterable function object"。
+
 ## 3. 实施顺序（最小步进，每步可验证）
 
 1. **建身份与目录**：本地账户 `alpha-svc` + `D:\dsh\alpha\{home,work}`；
