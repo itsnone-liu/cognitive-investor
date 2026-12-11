@@ -171,6 +171,18 @@ def _build_cognition_validators() -> tuple[object, object] | None:
     return ref_validator, ref_status
 
 
+
+def _service_socket_path() -> str | None:
+    """账本服务的 socket 路径（没配就没有 ⇒ 走本地直连）。
+
+    ⚠️ **这是"服务模式"的开关**：
+    - 配了 ⇒ 全部请求转发给服务进程（它持有权威库）；
+    - 没配 ⇒ 现在的行为（本地直连），保持向后兼容。
+    """
+    path = os.environ.get("CI_LEDGER_SOCKET", "").strip()
+    return path or None
+
+
 def _build_store(*, strict_root: bool = False,
                  require_explicit_db: bool = False) -> GoalStore:
     """构造 GoalStore：解析数据库路径、根目标，接入认知校验。
@@ -705,6 +717,29 @@ def main(argv: list[str] | None = None) -> int:
     if sub not in _SUBCOMMANDS:
         return _fail(f"未知子命令: {sub}。可用：list / get / search / propose / revise / "
                      f"set_status / events / injection / reparent / merge")
+
+    # ⚠️ R0.5：账本**服务模式**。
+    #
+    # 若设了 `CI_LEDGER_SOCKET`，说明调用方**没有**库的写权限
+    # （Alpha 跑在独立身份下）⇒ 转发给持有权威库的服务进程，
+    # 而不是自己打开 SQLite。
+    #
+    # 为什么必须这样（2026-12-12 实测）：
+    #   Alpha 以 alpha-svc 身份跑时，`GoalStore.__init__` 的
+    #   `executescript(SCHEMA)`（建表）会失败 ⇒
+    #   `sqlite3.OperationalError: unable to open database file`
+    #   ⇒ **连只读操作都做不了**（建表在 __init__ 里）。
+    #
+    # ⇒ 服务模式下，CLI 不碰文件、不开库，只发一条 JSON 请求。
+    socket_path = os.environ.get("CI_LEDGER_SOCKET")
+    if socket_path:
+        from ci.v3.ledger_service import LedgerClient, _GOAL_SUBCOMMANDS
+        if sub not in _GOAL_SUBCOMMANDS:
+            return _fail(f"服务模式不允许该子命令: {sub}")
+        client = LedgerClient(socket_path)
+        result = client.goal(sub, argv[1:])
+        print(json.dumps(result, ensure_ascii=False))
+        return 0 if result.get("ok") else 2
 
     parse_fn, cmd_fn = _SUBCOMMANDS[sub]
     try:

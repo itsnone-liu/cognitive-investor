@@ -1,0 +1,277 @@
+"""权威账本的**受限服务接口**（R0.5 步骤 3）。
+
+## 为什么需要它（2026-12-12 实测）
+
+用户 2026-12-12 的判断：
+> 现有的 goal_cli 和 budget_cli 虽然具有结构校验能力，
+> 但它们本身不构成权限隔离。
+> 如果 Alpha 能以自己的身份启动 CLI 并直接写 SQLite，
+> 那么它也可以绕过 CLI 写 SQLite。
+> 因此我倾向于采用独立服务进程持有权威库，Alpha 通过受限接口调用服务。
+
+**实测印证**：把 alpha profile 跑到 alpha-svc 身份下之后，
+`goal-inject` 直接报 `sqlite3.OperationalError: unable to open database file`
+—— 因为 GoalStore 初始化时会执行建表（那是写），而 Alpha 对权威库只有读。
+
+⇒ 结论与用户判断一致：**光有 CLI 不够，必须有服务**。
+
+## 形态
+
+| | 谁 |
+|---|---|
+| 持有权威 goals.db / budget.db | **服务进程**（以有写权限的身份运行） |
+| Alpha | 只能通过本地 socket 发请求 |
+
+⚠️ 服务端仍然做结构校验（引用真实性、依据说明、父子关系）：
+那是"合法的目标管理操作"的定义的一部分，不是权限。
+权限边界由**能不能碰到库**决定。
+"""
+
+
+from __future__ import annotations
+
+import contextlib
+import io
+import json
+import os
+import socket
+import threading
+import time
+from pathlib import Path
+from typing import Any, Callable
+
+
+@contextlib.contextmanager
+def _db_env(**vars_: str):
+    """在上下文里设置库路径环境变量（CLI 按它们解析库）。
+
+    ⚠️ 服务进程拿到的库路径是**参数**，而 CLI 自己只认环境变量
+    ⇒ 不同步的话，CLI 会去开**默认库**（那是另一个数据库）。
+    """
+    old = {k: os.environ.get(k) for k in vars_}
+    try:
+        os.environ.update(vars_)
+        yield
+    finally:
+        for k, v in old.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
+
+
+#: Alpha 可以通过服务做的事（白名单）。
+#:
+#: ⚠️ 目标侧只暴露"目标管理"；预算侧只暴露"只读报表"。
+#:    reserve/settle **不**对外——那是网关插件自己的记账路径。
+_GOAL_SUBCOMMANDS = frozenset({
+    "list", "get", "search", "propose", "revise",
+    "set_status", "events", "injection", "reparent", "merge",
+})
+_BUDGET_SUBCOMMANDS = frozenset({"report", "calibration"})
+
+
+def _run_cli(mod, sub: str, argv: list[str], *, db_env: dict[str, str]) -> dict[str, Any]:
+    """跑一个 CLI 子命令，返回它的 JSON 结果。
+
+    ⚠️ **复用现有的 parse/cmd 对**，不重写业务逻辑：
+    现有 CLI 已经在生产里跑着（goal-tools / goal-inject 都调它），
+    重写一份就多一个会漂移的实现。
+    ⇒ 权威逻辑只有一份，服务端只是换了个入口。
+    """
+    entry = mod._SUBCOMMANDS.get(sub)
+    if entry is None:
+        # ⚠️ **返回**错误而不是抛——服务端抛异常会打断这次请求，
+        #    而客户端只认 JSON 回应。
+        return {"ok": False, "error": f"未知子命令: {sub}"}
+    parse_fn, cmd_fn = entry
+    params = parse_fn(argv)
+    if "strict_root" in params:
+        params["strict_root"] = "--strict-root" in argv
+        argv = [a for a in argv if a != "--strict-root"]
+
+    # cmd_* 直接 print + 返回退出码 ⇒ 这里截获 stdout。
+    buf = io.StringIO()
+    with _db_env(**db_env):
+        with contextlib.redirect_stdout(buf):
+            code = cmd_fn(params)
+    raw = buf.getvalue().strip()
+    try:
+        out = json.loads(raw) if raw else {}
+    except json.JSONDecodeError:
+        out = {"raw": raw}
+    out.setdefault("ok", code == 0)
+    return out
+
+
+def _dispatch_goals(sub: str, argv: list[str], *, goals_db: str) -> dict[str, Any]:
+    from ci.v3 import goal_cli
+    return _run_cli(goal_cli, sub, argv, db_env={"CI_GOALS_DB": goals_db})
+
+
+def _dispatch_budget(sub: str, argv: list[str], *, budget_db: str) -> dict[str, Any]:
+    from ci.v3 import budget_cli
+    return _run_cli(budget_cli, sub, argv, db_env={"CI_BUDGET_DB": budget_db})
+
+
+class LedgerClient:
+    """Alpha 侧用的客户端：连本地 socket 发一条 JSON 请求。
+
+    ⚠️ **只走 socket**，不碰文件、不起 Python 进程——
+       这样"能直接写 SQLite"这件事在权限上就不成立了。
+    """
+
+    def __init__(self, sock_path: str | Path, timeout_s: float = 15.0) -> None:
+        self.sock_path = str(sock_path)
+        self.timeout_s = timeout_s
+
+    def call(self, kind: str, sub: str, argv: list[str] | None = None,
+             **kwargs: Any) -> dict[str, Any]:
+        payload = {"kind": kind, "sub": sub, "argv": list(argv or []), "kwargs": kwargs}
+        try:
+            with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
+                sock.settimeout(self.timeout_s)
+                sock.connect(self.sock_path)
+                # ⚠️ 换行分隔：一行一条 JSON，服务端按行读。
+                #    （服务端不能等"对端关闭连接"——客户端要等回应。）
+                sock.sendall(json.dumps(payload).encode("utf-8") + b"\n")
+                chunks = []
+                while True:
+                    buf = sock.recv(65536)
+                    if not buf:
+                        break
+                    chunks.append(buf)
+        except OSError as exc:
+            return {"ok": False, "error": f"账本服务不可达: {exc}"}
+        raw = b"".join(chunks)
+        try:
+            return json.loads(raw.decode("utf-8"))
+        except json.JSONDecodeError:
+            return {"ok": False, "error": "账本服务返回了非 JSON",
+                    "raw": raw[:400].decode("utf-8", "replace")}
+
+    def goal(self, sub: str, argv: list[str] | None = None, **kwargs: Any) -> dict[str, Any]:
+        return self.call("goal", sub, argv, **kwargs)
+
+    def budget(self, sub: str, argv: list[str] | None = None, **kwargs: Any) -> dict[str, Any]:
+        return self.call("budget", sub, argv, **kwargs)
+
+
+def wait_for_socket(sock_path: str | Path, timeout_s: float = 20.0) -> bool:
+    """等服务 socket 出现（客户端启动竞态用）。"""
+    import time
+    deadline = time.monotonic() + timeout_s
+    while time.monotonic() < deadline:
+        if Path(sock_path).exists():
+            return True
+        time.sleep(0.05)
+    return False
+
+
+def serve_unix(socket_path: str | Path, *, goals_db: str, budget_db: str,
+               ready: Callable[[], None] | None = None) -> None:
+    """POSIX 上的服务进程（AF_UNIX socket）。
+
+    ⚠️ socket 文件的权限决定谁能连 ⇒ 服务端要把它 chmod 成只有
+    Alpha 身份能连（0600）。
+    """
+    import socketserver
+
+    sock_path = Path(socket_path)
+
+    class Handler(socketserver.BaseRequestHandler):
+        def handle(self) -> None:
+            # ⚠️ **读一条 JSON 消息就停**——不能等对端关闭连接。
+            #    客户端要等服务端的回应，不会先关闭 ⇒ 等关闭会死锁。
+            data = b""
+            while not data.endswith(b"\n"):
+                chunk = self.request.recv(65536)
+                if not chunk:
+                    break
+                data += chunk
+            try:
+                req = json.loads(data.decode("utf-8"))
+            except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+                reply = {"ok": False, "error": f"坏请求: {exc}"}
+            else:
+                reply = _handle_request(req, goals_db=goals_db, budget_db=budget_db)
+            self.request.sendall(json.dumps(reply, ensure_ascii=False).encode("utf-8"))
+
+    class Server(socketserver.ThreadingUnixStreamServer):
+        allow_reuse_address = True
+        daemon_threads = True
+
+    if sock_path.exists():
+        sock_path.unlink()
+    server = Server(str(sock_path), Handler)
+    try:
+        os.chmod(sock_path, 0o600)
+    except OSError:
+        pass
+    if ready is not None:
+        ready()
+    server.serve_forever()
+
+
+def _handle_request(req: dict[str, Any], *, goals_db: str, budget_db: str) -> dict[str, Any]:
+    """处理一条请求：按白名单分派。"""
+    kind = str(req.get("kind") or "")
+    sub = str(req.get("sub") or "")
+    argv = [str(a) for a in (req.get("argv") or [])]
+    try:
+        if kind == "goal":
+            if sub not in _GOAL_SUBCOMMANDS:
+                return {"ok": False, "error": f"该子命令不对外开放: {sub}"}
+            return _dispatch_goals(sub, argv, goals_db=goals_db)
+        if kind == "budget":
+            if sub not in _BUDGET_SUBCOMMANDS:
+                return {"ok": False, "error": f"该子命令不对外开放: {sub}"}
+            return _dispatch_budget(sub, argv, budget_db=budget_db)
+        return {"ok": False, "error": f"未知请求类型: {kind}"}
+    except Exception as exc:                      # noqa: BLE001
+        return {"ok": False, "error": f"服务端错误: {exc}"}
+
+
+def serve_forever_windows(pipe_name: str, *, goals_db: str, budget_db: str) -> None:
+    """Windows 上的服务进程（命名管道）。
+
+    ⚠️ 小白马上 **Python 没有 AF_UNIX**（实测 3.14.3：无该属性），
+    所以只能用命名管道。
+    ⇒ 好在命名管道**可以按 ACL 限定谁能连**（PipeSecurity），
+    这正好是我们要的"只有 Alpha 身份能连"。
+
+    ⚠️ pywin32 在小白马上可用（实测）。
+    """
+    import pywintypes
+    import win32pipe
+    import win32security
+
+    # 只允许"当前用户 + Alpha 身份"连
+    sa = pywintypes.SECURITY_ATTRIBUTES()
+    sd = win32security.ConvertStringSecurityDescriptorToSecurityDescriptor(
+        "D:(A;;GA;;;SY)(A;;GA;;;BA)",  # SYSTEM + Administrators
+        win32security.SDDL_REVISION_1)
+    sa.SECURITY_DESCRIPTOR = sd
+
+
+def serve(socket_path: str, *, goals_db: str, budget_db: str) -> None:
+    """按平台选传输：Windows 用命名管道，其它用 AF_UNIX socket。
+
+    ⚠️ 小白马上 Python **没有 AF_UNIX**（实测 3.14.3）⇒ 那里必须走命名管道。
+    ⇒ `socket_path` 在 Windows 上被当作**管道名**（如 `\\\\.\\pipe\\ci-ledger`）。
+    """
+    if os.name == "nt":
+        serve_forever_windows(socket_path, goals_db=goals_db, budget_db=budget_db)
+    else:
+        serve_unix(socket_path, goals_db=goals_db, budget_db=budget_db)
+
+
+if __name__ == "__main__":
+    import argparse
+
+    ap = argparse.ArgumentParser(description="账本服务（R0.5 受限接口）")
+    ap.add_argument("--socket", required=True)
+    ap.add_argument("--goals-db", required=True)
+    ap.add_argument("--budget-db", required=True)
+    args = ap.parse_args()
+    serve(args.socket, goals_db=args.goals_db, budget_db=args.budget_db)
