@@ -496,6 +496,38 @@ class BudgetGateway:
                            "reserved": row["reserved"], "created_at": row["created_at"]})
         return reaped
 
+    def record_usage(self, day: str, *, input_tokens: int, output_tokens: int,
+                     provider: str = "", model: str = "",
+                     cost_basis: str = "reported", note: str = "",
+                     pool: str = DEFAULT_POOL) -> dict:
+        """**直接**记一笔已发生的消耗（不走预留）。
+
+        ## 为什么需要（2026-12-12 模型网关）
+
+        模型网关那一侧：请求**已经打到上游了**（钱已经花了），
+        这时候额度可能刚好触顶 ⇒ `reserve()` 会抛 BudgetExceeded
+        ⇒ 如果记账依赖"先预留后结算"，这笔就**记不进去**
+        ⇒ 账本会永远偏小 ⇒ 网关那道闸门形同虚设。
+
+        ⇒ 真实发生的消耗必须**无条件记进去**（哪怕超了上限）。
+        超额由 `report` 的 `over_limit`/`over_by` 暴露，由上层决定停机。
+
+        ⚠️ 这**不是**给普通调用方开后门：普通路径仍走 reserve→settle。
+        这里只给"钱已经花了、必须记账"的情形用。
+        """
+        actual = max(0, int(input_tokens) + int(output_tokens))
+        self._conn.execute(
+            "INSERT INTO calls(id,reservation_id,day,pool,provider,model,request_id,"
+            "input_tokens,output_tokens,reasoning_tokens,cache_tokens,cost_basis,note,created_at)"
+            " VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            (f"rc_{uuid.uuid4().hex}", "", day, pool, provider, model, "",
+             int(input_tokens), int(output_tokens), 0, 0, cost_basis, note, _now()))
+        self._conn.execute(
+            "UPDATE pools SET spent_tokens = spent_tokens + ? WHERE day=? AND pool=?",
+            (actual, day, pool))
+        self._conn.commit()
+        return {"charged": actual, "day": day, "pool": pool}
+
     def load(self, reservation_id: str) -> Reservation:
         """按 id 取回预留的**权威**记录。
 
