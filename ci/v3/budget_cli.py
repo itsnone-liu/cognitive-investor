@@ -195,7 +195,27 @@ def _cmd_report(params: dict[str, Any]) -> int:
     if not day:
         raise ValueError("缺少 --day")
     gw = _gateway(write=False)
-    _ok(gw.report(day))
+    out = gw.report(day)
+    # ⚠️ 超发状态要显眼——"已用 > 上限"是估算偏低造成的，
+    #    运行者必须能一眼看到（而且此时网关会停止新增调用）。
+    for name, p in (out.get("pools") or {}).items():
+        limit = int(p.get("limit") or 0)
+        spent = int(p.get("spent") or 0)
+        p["over_limit"] = bool(limit > 0 and spent > limit)
+        p["over_by"] = max(0, spent - limit)
+    _ok(out)
+    return 0
+
+
+def _cmd_calibration(params: dict[str, Any]) -> int:
+    """按模型汇总"预留 vs 实际"的偏差——用来校准估算系数。"""
+    argv = params["argv"]
+    day = _arg(argv, "--day")
+    if not day:
+        raise ValueError("缺少 --day")
+    pool = _arg(argv, "--pool", DEFAULT_POOL) or DEFAULT_POOL
+    gw = _gateway(write=False)
+    _ok(gw.calibration(day, pool))
     return 0
 
 
@@ -220,6 +240,7 @@ _SUBCOMMANDS = {
     "settle": _cmd_settle,
     "void": _cmd_void,
     "report": _cmd_report,
+    "calibration": _cmd_calibration,
     "set-limit": _cmd_set_limit,
 }
 

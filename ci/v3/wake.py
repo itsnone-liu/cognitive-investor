@@ -1,0 +1,394 @@
+"""自主唤醒的**前置检查**（系统 B · B2-3）。
+
+## 这个模块做什么
+
+唤醒不是派发任务，而是**给予 Alpha 一次自主活动的机会**。
+调度器只负责"什么时候给机会"，**不决定 Alpha 做什么**。
+
+⇒ 唤醒之前有三件事必须先确认，否则这次机会不该发生：
+
+1. **根目标有效** —— 读不到权威根目标 ⇒ 拒绝启动。
+   Alpha 没有根目标就没有方向，这种"自主"是乱跑，不是自主。
+   （`--strict-root` 的语义：读不到就**显式失败**，不静默套默认值。）
+
+2. **当日预算可用** —— 当天的额度池必须已建、且还有余额。
+   没有额度 ⇒ 不许外呼（网关侧也会拒，但那时已经产生了调用尝试）。
+
+3. **没有正在进行的自主回合** —— 上一轮还在跑 ⇒ 不重复启动。
+   （"如果 Alpha 正在工作，则不重复启动新的自主回合。"）
+
+## 为什么不预选目标
+
+用户的设计明确要求：
+> 不要由调度器预先选择目标，也不要在唤醒时强制调用目标分解模块。
+> DSH 已经具备正常的推理与任务执行能力，应该让 Alpha 自己决定
+> 是否需要分解、查询记忆、调用子 Agent 或开展新的研究。
+
+⇒ 这个模块**只做检查**，不选目标、不给建议、不提示研究什么。
+它返回的是一个"准不准跑"的判断与原因，不是任务清单。
+
+## 用法
+
+    from ci.v3.wake import WakeGate
+    gate = WakeGate(goals_db=..., budget_db=...)
+    decision = gate.check(now=...)
+    if decision.ok:
+        ...启动一次自主回合...
+        gate.release()
+    else:
+        print(decision.reason)
+"""
+from __future__ import annotations
+
+import json
+import os
+import time
+import uuid
+from dataclasses import dataclass, field
+from datetime import date, datetime
+from pathlib import Path
+from typing import Any
+
+from ci.v3.budget import BudgetGateway
+
+DEFAULT_POOL = "default"
+
+
+@dataclass
+class WakeDecision:
+    """一次唤醒前置检查的结果。
+
+    `ok` 为 False 时 `reason` 必须说清**是哪一条不满足**——
+    运行者要看的是"为什么这次没跑"，不是一句"拒绝"。
+    """
+
+    ok: bool
+    reason: str = ""
+    #: 检查细节（根目标 id、预算余额、锁持有者……），供日志与审计。
+    detail: dict[str, Any] = field(default_factory=dict)
+    #: 根目标 id（读到了才有）。
+    root_goal_id: str | None = None
+
+    def as_dict(self) -> dict[str, Any]:
+        return {
+            "ok": self.ok,
+            "reason": self.reason,
+            "detail": self.detail,
+            "root_goal_id": self.root_goal_id,
+        }
+
+
+class WakeBusy(RuntimeError):
+    """已经有自主回合在跑。"""
+
+
+class _RunLock:
+    """跨进程的"只允许一个自主回合"锁。
+
+    ## 为什么不用文件锁 API
+
+    - `fcntl.flock` 在 Linux 上好用，但小白马是 Windows（`msvcrt.locking`
+      语义完全不同）；
+    - `os.mkdir` 是**跨平台原子**的（已存在就失败）⇒ 用它当锁。
+
+    ⇒ 目录里放 `owner.json`，便于判断是不是**陈旧锁**。
+
+    ## 两种持有模式（2026-12-12 踩到）
+
+    锁有两个用途，**回收规则不同**：
+
+    | 模式 | 谁持有 | 回收规则 |
+    |---|---|---|
+    | `run` | 跑整个自主回合的进程 | pid 不在了 ⇒ 陈旧，回收 |
+    | `reserve` | "检查通过、这一轮归我"的**预约** | 只能按**时长**回收 |
+
+    为什么 `reserve` 不能按 pid 回收：预约是 `check` 进程拿到的，
+    而 `check` 进程**本来就该立刻退出**（它只是问一句"能不能跑"）。
+    ⇒ 按 pid 回收会把"刚预约好的锁"当成陈旧锁清掉 ⇒ 两个调度器能同时开跑。
+
+    ⇒ `reserve` 模式用 **token** 认领：`check` 拿到 token，
+    回合结束后凭 token 放锁；时长超限（`stale_after_s`）才回收。
+    """
+
+    def __init__(self, path: Path) -> None:
+        self.path = Path(path)
+        self._acquired = False
+        self._token: str | None = None
+
+    def owner(self) -> dict[str, Any] | None:
+        """读锁的持有者信息；没有锁 ⇒ None。"""
+        owner_file = self.path / "owner.json"
+        if not owner_file.exists():
+            return None
+        try:
+            return json.loads(owner_file.read_text(encoding="utf-8"))
+        except (json.JSONDecodeError, OSError):
+            return {"pid": None, "unknown": True}
+
+    def _alive(self, pid: int | None) -> bool:
+        """pid 是否还活着（只在本机能判断）。"""
+        if not pid:
+            return True          # 判不出来 ⇒ 保守当作活着
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            return False
+        except PermissionError:
+            return True          # 存在但无权限 ⇒ 活着
+        except OSError:
+            return True
+        return True
+
+    def acquire(self, *, now: float | None = None, stale_after_s: int = 6 * 3600,
+                mode: str = "run") -> dict[str, Any]:
+        """拿到锁。已被占用 ⇒ 抛 WakeBusy。
+
+        `stale_after_s` 是兜底：超过这个时长即便持有者"看起来活着"
+        也当陈旧处理（防止 pid 复用/容器重启导致永久锁死）。
+
+        `mode="reserve"` 时不做 pid 回收（见类文档的说明）。
+        """
+        now = now if now is not None else time.time()
+        token = uuid.uuid4().hex
+        self.path.mkdir(parents=True, exist_ok=True)
+        try:
+            self.path.rmdir()          # 空目录才能删
+        except OSError:
+            pass
+        try:
+            self.path.mkdir(parents=True)
+        except FileExistsError:
+            owner = self.owner() or {}
+            age = now - float(owner.get("started_at") or now)
+            same_host = owner.get("host") == _hostname()
+            reclaim = False
+            if mode != "reserve" and same_host and not self._alive(owner.get("pid")):
+                # 持有者已死 ⇒ 陈旧锁，清理后重试一次。
+                reclaim = True
+            elif age > stale_after_s:
+                reclaim = True
+            if reclaim:
+                self._force_release()
+                try:
+                    self.path.mkdir(parents=True)
+                except FileExistsError:
+                    raise WakeBusy(f"自主回合已在运行：{owner}")
+            else:
+                raise WakeBusy(f"自主回合已在运行：{owner}")
+        (self.path / "owner.json").write_text(
+            json.dumps({"pid": os.getpid(), "started_at": now, "host": _hostname(),
+                        "token": token, "mode": mode}, ensure_ascii=False),
+            encoding="utf-8")
+        self._acquired = True
+        self._token = token
+        return self.owner() or {}
+
+    def _force_release(self) -> None:
+        try:
+            owner_file = self.path / "owner.json"
+            if owner_file.exists():
+                owner_file.unlink()
+            self.path.rmdir()
+        except OSError:
+            pass
+
+    def release(self, token: str | None = None) -> None:
+        """释放锁。
+
+        - 给了 `token` ⇒ 必须与锁里的 token 一致才放（`reserve` 模式用）。
+        - 没给 ⇒ 按 pid 认领（`run` 模式用）。
+        """
+        owner = self.owner()
+        if owner is None:
+            self._acquired = False
+            return
+        if token is not None:
+            if owner.get("token") != token:
+                return                   # 不是我们预约的锁，别动
+        elif owner.get("pid") not in (None, os.getpid()):
+            return                       # 不是我们的锁，别动
+        self._force_release()
+        self._acquired = False
+        self._token = None
+
+    @property
+    def token(self) -> str | None:
+        """本次 acquire 拿到的 token（`reserve` 模式凭它放锁）。"""
+        return self._token
+
+    def __enter__(self) -> "_RunLock":
+        self.acquire()
+        return self
+
+    def __exit__(self, *exc: object) -> None:
+        self.release()
+
+
+def _hostname() -> str:
+    try:
+        import socket
+        return socket.gethostname()
+    except Exception:                       # noqa: BLE001
+        return "unknown"
+
+
+class WakeGate:
+    """自主唤醒的前置检查。
+
+    ## 参数
+
+    - `goals_db`：目标库路径（权威那份）。
+    - `budget_db`：预算账本路径。
+    - `lock_path`：自主回合的运行锁路径。
+    - `root_goal`：权威根目标（`{"id": ..., "metric": ..., ...}`）。
+      **必须显式给**——读不到就不许唤醒（`strictRoot` 语义）。
+    - `pool`：预算池名。
+    """
+
+    def __init__(self, *, goals_db: str | Path, budget_db: str | Path,
+                 lock_path: str | Path, root_goal: dict[str, Any] | None,
+                 pool: str = DEFAULT_POOL) -> None:
+        self.goals_db = Path(goals_db)
+        self.budget_db = Path(budget_db)
+        self.root_goal = root_goal
+        self.pool = pool
+        self.lock = _RunLock(Path(lock_path))
+
+    # —— 检查 1：根目标 ——
+
+    def _check_root(self) -> tuple[bool, str, str | None]:
+        """根目标必须存在且有效。
+
+        有效性判据：必须是一个 dict，有非空 `id`。
+        没有 `id` 的根目标没法作为"方向"——那不是根目标，是配置残缺。
+        """
+        if self.root_goal is None:
+            return False, "根目标缺失（strictRoot：读不到权威根目标就不许自主行动）", None
+        if not isinstance(self.root_goal, dict):
+            return False, "根目标格式错误（不是对象）", None
+        rid = str(self.root_goal.get("id") or "").strip()
+        if not rid:
+            return False, "根目标缺少 id", None
+        return True, "", rid
+
+    # —— 检查 2：当日预算 ——
+
+    def _check_budget(self, day: str) -> tuple[bool, str, dict[str, Any]]:
+        """当日额度池必须已建，且还有余额。
+
+        ⚠️ 不在这里建池——额度由 `ensure_day()` 按配置建。
+        自主唤醒**只消费**额度，不决定额度是多少（那会变成"自设额度"，
+        而交接明确要求"不使用错误日期或自设额度"）。
+        """
+        try:
+            gw = BudgetGateway(self.budget_db)
+        except Exception as exc:                       # noqa: BLE001
+            return False, f"预算账本不可用：{exc}", {}
+        limit = gw.limit(day, self.pool)
+        spent, held = gw.used(day, self.pool)
+        detail = {"day": day, "pool": self.pool, "limit": limit,
+                  "spent": spent, "held": held,
+                  "remaining": limit - spent - held}
+        if limit <= 0:
+            return False, (f"{day}/{self.pool} 未设定额度（不允许外呼）"), detail
+        if spent > limit:
+            return False, (f"{day}/{self.pool} 已超上限 {limit}（已用 {spent}），停止新增调用"), detail
+        if limit - spent - held <= 0:
+            return False, (f"{day}/{self.pool} 额度已用尽（已用 {spent}，占用 {held}）"), detail
+        return True, "", detail
+
+    # —— 检查 3：没有正在进行的自主回合 ——
+
+    def _check_lock(self, *, now: float | None) -> tuple[bool, str, dict[str, Any]]:
+        """拿运行锁。
+
+        ⚠️ 用 `reserve` 模式：**不按 pid 回收**。
+        检查进程本来就该立刻退出（它只是问一句"能不能跑"），
+        按 pid 回收会把"刚预约好的锁"当成陈旧锁清掉 ⇒ 两个调度器能同时开跑。
+        """
+        try:
+            self.lock.acquire(now=now, mode="reserve")
+        except WakeBusy as exc:
+            return False, f"已有自主回合在运行，不重复启动（{exc}）", {"lock": str(self.lock.path)}
+        return True, "", {"lock": str(self.lock.path), "token": self.lock.token}
+
+    # —— 总检查 ——
+
+    def check(self, *, day: str | None = None, now: float | None = None,
+              hold: bool = True) -> WakeDecision:
+        """跑完三条检查。
+
+        ⚠️ 顺序有意义：**先查锁**——已经在跑的时候，
+        不该再做根目标/预算的读取（那是无用功），
+        而且更不该因为根目标读不到而给出"根目标缺失"的误导性原因。
+
+        ## `hold` 参数
+
+        - `hold=True`（默认）：检查通过后**持有**锁，直到调用 `release()`。
+          这是"检查 + 占位"——调度器据此知道"这一轮归我了"，
+          避免两个调度器同时开跑。
+        - `hold=False`：只做**只读检查**，不碰锁（用于"我只想知道能不能跑"）。
+          此时不会因为"已有回合在跑"而失败——那由 `check_busy()` 单独判断。
+
+        ⇒ 检查**失败**时一律释放锁（不留残留）。
+        """
+        detail: dict[str, Any] = {}
+
+        if hold:
+            ok, reason, lock_detail = self._check_lock(now=now)
+            detail.update(lock_detail)
+            if not ok:
+                return WakeDecision(ok=False, reason=reason, detail=detail)
+        else:
+            owner = self.lock.owner()
+            detail["lock"] = str(self.lock.path)
+            detail["lock_holder"] = owner
+
+        try:
+            ok, reason, rid = self._check_root()
+            detail["root_goal_id"] = rid
+            if not ok:
+                if hold:
+                    self.lock.release()
+                return WakeDecision(ok=False, reason=reason, detail=detail,
+                                    root_goal_id=rid)
+
+            day = day or date.today().isoformat()
+            ok, reason, budget_detail = self._check_budget(day)
+            detail.update(budget_detail)
+            if not ok:
+                if hold:
+                    self.lock.release()
+                return WakeDecision(ok=False, reason=reason, detail=detail,
+                                    root_goal_id=rid)
+
+            return WakeDecision(ok=True, reason="可以唤醒", detail=detail,
+                                root_goal_id=rid)
+        except Exception:
+            if hold:
+                self.lock.release()
+            raise
+
+    def check_busy(self) -> tuple[bool, dict[str, Any]]:
+        """只判断"有没有自主回合在跑"（不碰根目标/预算）。
+
+        调度器用它来决定"要不要跳过这次唤醒"，
+        而不会因为"根目标缺失"给出误导性的跳过理由。
+        """
+        owner = self.lock.owner()
+        return owner is not None, {"lock": str(self.lock.path), "owner": owner}
+
+    def release(self, token: str | None = None) -> None:
+        """结束本次自主回合（释放运行锁）。
+
+        `token`：`reserve` 模式下 `check` 返回的那个 token
+        （跨进程放锁时用它认领——`check` 进程已经退出了，
+        不能靠 pid）。
+        """
+        self.lock.release(token)
+
+    def __enter__(self) -> "WakeGate":
+        return self
+
+    def __exit__(self, *exc: object) -> None:
+        self.release()

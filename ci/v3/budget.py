@@ -46,6 +46,17 @@ CREATE TABLE IF NOT EXISTS calls(
   input_tokens INTEGER, output_tokens INTEGER,
   reasoning_tokens INTEGER, cache_tokens INTEGER,
   cost_basis TEXT, note TEXT, created_at TEXT NOT NULL);
+
+-- 预留与实际消耗的偏差（2026-12-12）。
+-- 用途：估算系数（charsPerToken 等）需要按**模型**校准，
+-- 而校准需要历史偏差样本。正数 = 实际超过预留（估算偏低）。
+CREATE TABLE IF NOT EXISTS deviations(
+  id TEXT PRIMARY KEY, reservation_id TEXT NOT NULL, day TEXT NOT NULL, pool TEXT NOT NULL,
+  provider TEXT, model TEXT, purpose TEXT,
+  reserved INTEGER NOT NULL, charged INTEGER NOT NULL,
+  deviation INTEGER NOT NULL, ratio REAL,
+  est_input INTEGER, max_output INTEGER, breakdown TEXT,
+  created_at TEXT NOT NULL);
 """
 
 DEFAULT_POOL = "default"
@@ -124,17 +135,36 @@ class BudgetGateway:
     # ---------------- 两阶段 ----------------
     def reserve(self, day: str, est_input: int, max_output: int, *,
                 pool: str = DEFAULT_POOL, meta: dict[str, Any] | None = None) -> Reservation:
-        """原子预留。额度不足抛 BudgetExceeded；不提供"先调用后补记"。"""
+        """原子预留。额度不足抛 BudgetExceeded；不提供"先调用后补记"。
+
+        ## 超发怎么办（2026-12-12）
+
+        预留是**估算**上界，实际消耗可能超过预留（估算偏低）。
+        `settle()` 允许 charged > reserved ⇒ 已结算额可能超过当日上限。
+        ⇒ 这里在预留时**额外检查已结算额**：一旦已用超过上限，
+        即使还有"名义额度"也拒绝新的调用。
+
+        这不是"提前熔断"，是**真实记账后的硬停**：超发已经发生了，
+        继续放行只会让偏离更大。
+        """
         need = max(0, int(est_input)) + max(0, int(max_output))
         if self.limit(day, pool) <= 0:
             raise BudgetExceeded(f"{day}/{pool} 未设定额度，拒绝调用（无额度不得外呼）")
         with self._lock, self._conn:          # 显式事务：读-改-写原子
             self._conn.execute("BEGIN IMMEDIATE")
             spent, held = self.used(day, pool)
-            if spent + held + need > self.limit(day, pool):
+            limit = self.limit(day, pool)
+            if spent > limit:
+                # ⚠️ 已经超发（估算偏低导致）⇒ 停止新增调用。
                 self._conn.execute("ROLLBACK")
                 raise BudgetExceeded(
-                    f"{day}/{pool} 额度不足：上限 {self.limit(day, pool)}，"
+                    f"{day}/{pool} 已超上限：上限 {limit}，已实际用 {spent}"
+                    f"（超发 {spent - limit}）。停止新增调用；"
+                    f"请检查估算系数是否偏低。")
+            if spent + held + need > limit:
+                self._conn.execute("ROLLBACK")
+                raise BudgetExceeded(
+                    f"{day}/{pool} 额度不足：上限 {limit}，"
                     f"已用 {spent}，占用 {held}，本次需 {need}")
             rid = uuid.uuid4().hex
             self._conn.execute(
@@ -182,8 +212,81 @@ class BudgetGateway:
                 (uuid.uuid4().hex, res.id, res.day, res.pool, provider, model, request_id,
                  input_tokens, output_tokens, reasoning_tokens, cache_tokens, cost_basis,
                  note or ("usage 缺失，按预留额计入" if unknown else ""), _now()))
+            self._record_deviation(res, actual, provider, model)
         return {"reservation_id": res.id, "status": status, "charged": actual,
                 "released": res.reserved - actual if not unknown else 0}
+
+    def _record_deviation(self, res: Reservation, actual: int,
+                          provider: str = "", model: str = "") -> None:
+        """记一条"预留 vs 实际"的偏差样本。
+
+        ## 为什么要有这张表（2026-12-12）
+
+        预算是**估算**上界。实际消耗可能超过预留（估算偏低）。
+        要校准估算系数（`charsPerToken` 等），就需要**按模型**的历史偏差样本：
+        哪些模型经常低估、低估多少倍。
+
+        ⇒ 每次结算都记一条：reserved / charged / deviation / ratio，
+        外加预留时的估算明细（est_input / max_output / breakdown）。
+        """
+        meta: dict[str, Any] = {}
+        try:
+            row = self._conn.execute(
+                "SELECT meta_json FROM reservations WHERE id=?", (res.id,)).fetchone()
+            if row and row["meta_json"]:
+                meta = json.loads(row["meta_json"])
+        except (json.JSONDecodeError, TypeError):
+            meta = {}
+        breakdown = meta.get("breakdown")
+        self._conn.execute(
+            "INSERT INTO deviations(id,reservation_id,day,pool,provider,model,purpose,"
+            "reserved,charged,deviation,ratio,est_input,max_output,breakdown,created_at)"
+            " VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            (uuid.uuid4().hex, res.id, res.day, res.pool, provider, model,
+             meta.get("purpose"), res.reserved, actual, actual - res.reserved,
+             (actual / res.reserved) if res.reserved else None,
+             meta.get("est_input"), meta.get("max_output"),
+             json.dumps(breakdown, ensure_ascii=False) if breakdown else None,
+             _now()))
+
+    def calibration(self, day: str, pool: str = DEFAULT_POOL) -> dict:
+        """按模型汇总偏差——用来校准估算系数。
+
+        返回每个模型的：样本数、预留均值、实际均值、比值中位数、
+        以及"实际超过预留"的次数（低估率）。
+        """
+        rows = self._conn.execute(
+            "SELECT provider, model, reserved, charged, deviation FROM deviations"
+            " WHERE day=? AND pool=?", (day, pool)).fetchall()
+        by: dict[str, dict[str, Any]] = {}
+        for r in rows:
+            key = f"{r['provider'] or '?'}/{r['model'] or '?'}"
+            b = by.setdefault(key, {
+                "samples": 0, "reserved_sum": 0, "charged_sum": 0,
+                "over_count": 0, "ratios": [],
+            })
+            b["samples"] += 1
+            b["reserved_sum"] += int(r["reserved"] or 0)
+            b["charged_sum"] += int(r["charged"] or 0)
+            if int(r["deviation"] or 0) > 0:
+                b["over_count"] += 1
+            if r["reserved"]:
+                b["ratios"].append(int(r["charged"] or 0) / int(r["reserved"]))
+        out: dict[str, Any] = {}
+        for key, b in by.items():
+            ratios = sorted(b["ratios"])
+            mid = len(ratios) // 2
+            median = ratios[mid] if ratios else None
+            if ratios and len(ratios) % 2 == 0:
+                median = (ratios[mid - 1] + ratios[mid]) / 2
+            out[key] = {
+                "samples": b["samples"],
+                "avg_reserved": b["reserved_sum"] // max(1, b["samples"]),
+                "avg_charged": b["charged_sum"] // max(1, b["samples"]),
+                "median_ratio": round(median, 3) if median is not None else None,
+                "underestimated_rate": round(b["over_count"] / max(1, b["samples"]), 3),
+            }
+        return {"day": day, "pool": pool, "models": out}
 
     def settle_partial(self, res: Reservation, *, known_input: int, known_output: int,
                        unknown_count: int, provider: str = "", model: str = "",
