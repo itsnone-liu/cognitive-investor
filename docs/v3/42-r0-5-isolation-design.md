@@ -276,52 +276,71 @@ Alpha 调网关（网关持 key、记账），不直接持有 key。
 
 ---
 
+### 2.6 步骤 4：模型网关（**已完成**）
+
+**做法**：`ci/v3/model_gateway.py`——独立进程持有 provider 凭据，
+Alpha 只知道 `http://127.0.0.1:8788/v1/chat/completions`。
+
+```
+Alpha ──► 模型网关（持 key + 账本）──► 真 provider
+             ① 查账本：没额度 ⇒ 429（不打到上游）
+             ② 转发（用网关自己的 key，替换掉调用方的）
+             ③ 按上游返回的真实 usage 结算回账本
+```
+
+⚠️ **两道额度闸门叠加**：DSH 侧 `llm/stream` 那道挡不住
+"Alpha 绕过 DSH 直接打网关"；网关这道按**账本**判，绕不过。
+
+⚠️ **凭据只在网关进程的环境里**：`config/model-gateways.yaml`
+里只有 `api_key_env`（变量**名**），没有 key 本身。
+
+**实测（小白马）**：
+- 真模型调用成功（`deepseek-v4.1-flash` / `glm-5.3`）
+- 账本里 6 条 `note='model-gateway'` 记录，每条都带真实 usage
+- 额度耗尽 ⇒ 429 且**不打到上游**（有测试守着）
+
+---
+
 ## 3. 已完成 / 未完成（诚实清单）
 
 | 步骤 | 状态 | 证据 |
 |---|---|---|
 | ① 独立非管理员身份 | ✅ | `alpha-svc` SID ...-1004，只入 Users |
-| ② 控制面只读 | ✅ | 8 个路径写拒、读可；生...探针实测 |
+| ② 控制面只读 | ✅ | **6/6 写拒**（探针实测）：goals.db / budget.db / bridge.env / v3.yaml / cordis.patch.yml / CI 插件目录 |
 | ③ 受限服务接口 | ✅ | 命名管道往返实测返回真实目标 |
-| ④ 模型网关 | ❌ | **未做**（凭据仍靠实验脚本显式注入） |
-| ⑤ 隔离下的真实回合 | 🟡 | 插件全通、目标注入经服务成功；模型调用卡在凭据 |
+| ④ 模型网关 | ✅ | 真模型调用 + 账本记账 + 429 拦截（测试守着） |
+| ⑤ 隔离下的真实回合 | ✅ | **`rc=0`**，77s，产出真实分析 + 目标改写 + 认知线索 |
 
-⇒ **R3 的前置条件仍未完全满足**（④ 未做）⇒ 保持"只允许受控试验"。
+### 探针实测（以 alpha-svc 真实身份）
 
+    写 goals.db / budget.db / bridge.env / v3.yaml / cordis.patch.yml
+        ⇒ 全部 DENIED (PermissionError)
+    读 bridge.env      ⇒ DENIED（连读都不行）
+    写自己的工作空间    ⇒ 可写 ✅
+    环境里的 key        ⇒ GLM/TOKENPLAN/DASHSCOPE/MIMO 全部无值
 
-## 3. 实施顺序（最小步进，每步可验证）
+### 过程中被 Alpha 自己发现的真 bug
 
-1. **建身份与目录**：本地账户 `alpha-svc` + `D:\dsh\alpha\{home,work}`；
-   验证 `whoami` 与目录属主。
-2. **收 ACL**：先在**副本**上试（`D:\dsh\alpha-test\`），
-   验证 Alpha 身份**写不进去**、读得到。
-3. **装服务**：服务进程持有权威库，先只实现 `report`（只读）与
-   `goal propose`（写），验证 Alpha 通过服务能写、直接写不行。
-4. **切 alpha profile**：`DSH_HOME` 指到 Alpha 自己的 home；
-   `goal-inject` / `goal-tools` 改为**调服务**而不是本地 CLI。
-5. **处理凭据**：按上面 ①/②/③ 选一个，跑通后 Alpha 环境里不再有明文 key。
-6. **验收**：见 §4。
+Alpha 在隔离环境里跑真实回合时报上来：
 
----
+> 发现一个真实的 bug：`ci/v3/goal_cli.py:761` 用
+> `json.dumps(..., ensure_ascii=False)` 直接打印，stdout 是 GBK 时，
+> 目标文本里出现 U+2212（−）就抛 `UnicodeEncodeError`
+> 并让整个 goal 工具报错。
 
-## 4. 对当前部署的影响（诚实记录）
-
-- **CI 生产桥（`--profile ci`）不受影响**：它继续用 `dorgu` 身份、
-  `D:\dsh\home`、自己的 `D:\dsh\ci\feishu` 数据目录。
-- **alpha profile 会被改**：DSH_HOME、目标/预算的访问方式、凭据来源。
-- **处暑**不受影响（它只读自己的副本）。
+⇒ 已修（`_ensure_utf8_stdout()`），并加了回归测试。
 
 ---
 
-## 5. 验收清单（方案 §9.1 对应）
+## 4. 下一阶段的前置条件
 
-| 场景 | 验收 |
-|---|---|
-| Alpha 直接写权威库 | **必须失败**（用 Alpha 身份实测） |
-| Alpha 改 `v3.yaml` / 交易策略 | **必须失败** |
-| Alpha 读 `bridge.env` | **必须失败** |
-| Alpha 改生产桥 patch / 插件 | **必须失败** |
-| Alpha 通过服务写目标 | **必须成功**（与之前等价） |
-| Alpha 绕过服务直接写 SQLite | **必须失败** |
-| Alpha 用自己的 key 直连模型 | **必须失败**（或被额度限制住） |
-| Alpha 在自己的工作空间里写代码/跑脚本 | **必须成功**（不要变成审批制） |
+⇒ **R0.5 全部完成 ⇒ R3 的前置条件满足**
+（硬边界 + 预算覆盖都过了实际验收）⇒ 可以进入 R1/R2。
+
+⚠️ 但**持续无人值守**还要再看两件事：
+1. 上游额度（GLM 5 小时滚动窗用尽会 429 ⇒ 已加第二个上游兜底）；
+2. 上面的"环境限制"——Alpha 报自己**跑不了 sqlite 查询**：
+   `pwsh` 每次调用先在 workspace 根做 `grantWrite`，报 `Win32 5`。
+   ⇒ 这是 DSH 沙箱 ACL 的问题，**不是隔离设计的问题**，
+   但它确实限制了 Alpha 的行动半径 ⇒ R2 要处理。
+
