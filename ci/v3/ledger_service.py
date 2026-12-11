@@ -114,6 +114,16 @@ def _dispatch_budget(sub: str, argv: list[str], *, budget_db: str) -> dict[str, 
     return _run_cli(budget_cli, sub, argv, db_env={"CI_BUDGET_DB": budget_db})
 
 
+def _is_windows_pipe(sock_path: str | Path) -> bool:
+    """这个 socket 路径是不是"命名管道"而不是 AF_UNIX 路径。
+
+    ⚠️ 小白马上 Python **没有 AF_UNIX**（实测 3.14.3），
+    所以服务在 Windows 上必须走命名管道。
+    ⇒ 用前缀区分：`\\\\.\\pipe\\xxx` ⇒ 命名管道；其它 ⇒ AF_UNIX 路径。
+    """
+    return str(sock_path).startswith("\\\\.\\pipe\\")
+
+
 class LedgerClient:
     """Alpha 侧用的客户端：连本地 socket 发一条 JSON 请求。
 
@@ -126,7 +136,42 @@ class LedgerClient:
         self.timeout_s = timeout_s
 
     def call(self, kind: str, sub: str, argv: list[str] | None = None,
-             **kwargs: Any) -> dict[str, Any]:
+            **kwargs: Any) -> dict[str, Any]:
+        if _is_windows_pipe(self.sock_path):
+            return self._call_windows(kind, sub, argv or [], **kwargs)
+        return self._call_unix(kind, sub, argv or [], **kwargs)
+
+    def _call_unix(self, kind: str, sub: str, argv: list[str],
+                   **kwargs: Any) -> dict[str, Any]:
+        """AF_UNIX 路径上的调用（Linux/macOS）。"""
+        payload = {"kind": kind, "sub": sub, "argv": list(argv or []), "kwargs": kwargs}
+        try:
+            with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
+                sock.settimeout(self.timeout_s)
+                sock.connect(self.sock_path)
+                # ⚠️ 换行分隔：一行一条 JSON，服务端按行读。
+                #    （服务端不能等"对端关闭连接"——客户端要等回应。）
+                sock.sendall(json.dumps(payload).encode("utf-8") + b"\n")
+                chunks = []
+                while True:
+                    buf = sock.recv(65536)
+                    if not buf:
+                        break
+                    chunks.append(buf)
+                    if b"\n" in buf:
+                        break
+        except socket.timeout:
+            return {"ok": False, "error": "账本服务不可达: timed out"}
+        except OSError as exc:
+            return {"ok": False, "error": f"账本服务不可达: {exc}"}
+        raw = b"".join(chunks).split(b"\n", 1)[0].decode("utf-8", "replace")
+        try:
+            return json.loads(raw)
+        except json.JSONDecodeError:
+            return {"ok": False, "error": f"坏回应: {raw[:200]}"}
+
+    def _call_windows(self, kind: str, sub: str, argv: list[str],
+                      **kwargs: Any) -> dict[str, Any]:
         payload = {"kind": kind, "sub": sub, "argv": list(argv or []), "kwargs": kwargs}
         try:
             with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
