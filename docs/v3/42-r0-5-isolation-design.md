@@ -319,6 +319,30 @@ Alpha ──► 模型网关（持 key + 账本）──► 真 provider
     写自己的工作空间    ⇒ 可写 ✅
     环境里的 key        ⇒ GLM/TOKENPLAN/DASHSCOPE/MIMO 全部无值
 
+### 服务接口的最终验收（以 alpha-svc 身份实测）
+
+    goal list                        rc=0  真实目标（gl_81b03127df…）
+    goal injection --strict-root     rc=0  根目标 + 分支文本
+    budget report --day 2026-12-12   rc=0  {"limit":49000000,"spent":27891734,"held":0}
+    budget set-limit                 rc=2  **被拒**：Alpha 不能改自己的额度上限
+
+⇒ 目标管理与预算记账**全程经服务**，Alpha 一次都没碰权威库文件。
+
+### 交易规则权威（已补完）
+
+⚠️ 复查发现：`trading-policy.yaml` 之前**没有任何代码读它**——
+权威其实还是"代码常量 + prod.yaml 的 broker 段"。
+⇒ 已补完（`ci/v3/trading_policy.py`）：`v3.yaml` 显式引用政策文件，
+`ci/config.py` 的 `BrokerConfig` 值**从政策来**，
+`ci/broker/paper.py` 的三个下单时间窗**从政策来**，
+**读不到政策 ⇒ 硬失败**（不静默回退到代码默认值）。
+
+实测（小白马）：
+
+    v3.yaml -> D:\dsh\ci\config\trading-policy.yaml
+    政策可读，broker 参数 15 项，与代码默认值**零差异**
+    缺政策 => TradingPolicyError（硬失败）
+
 ### 过程中被 Alpha 自己发现的真 bug
 
 Alpha 在隔离环境里跑真实回合时报上来：
