@@ -127,7 +127,8 @@ def test_list_empty(ws: Path) -> None:
     assert data["goals"] == []
 
 
-def test_list_with_goals(ws: Path) -> None:
+def test_list_with_goals(ws_with_cog: Path) -> None:
+    ws = ws_with_cog
     """有目标时 list 返回目标列表。"""
     # 先建一个目标
     _run(ws, "propose", "--title", "测试", "--desired-state", "能跑",
@@ -208,7 +209,8 @@ def test_search_missing_query(ws: Path) -> None:
     assert data["ok"] is False
 
 
-def test_search_hits(ws: Path) -> None:
+def test_search_hits(ws_with_cog: Path) -> None:
+    ws = ws_with_cog
     """search 关键词命中。"""
     _run(ws, "propose", "--title", "卖压识别", "--desired-state", "识别潜在卖压",
          "--why-contributes", "减少回撤→提高净收益",
@@ -251,8 +253,9 @@ def test_propose_missing_required(ws: Path) -> None:
     assert data["ok"] is False
 
 
-def test_propose_success(ws: Path) -> None:
+def test_propose_success(ws_with_cog: Path) -> None:
     """propose 成功返回 goal_id。"""
+    ws = ws_with_cog
     rc, data = _run(ws, "propose", "--title", "测试目标",
                     "--desired-state", "能跑", "--why-contributes", "提高收益",
                     "--cognition-refs", "nd_test001",
@@ -262,8 +265,9 @@ def test_propose_success(ws: Path) -> None:
     assert data["goal_id"].startswith("gl_")
 
 
-def test_propose_with_activate(ws: Path) -> None:
+def test_propose_with_activate(ws_with_cog: Path) -> None:
     """propose --activate 创建即为 active。"""
+    ws = ws_with_cog
     rc, data = _run(ws, "propose", "--title", "激活目标",
                     "--desired-state", "x", "--why-contributes", "y",
                     "--cognition-refs", "nd_test001",
@@ -274,6 +278,58 @@ def test_propose_with_activate(ws: Path) -> None:
     rc2, gdata = _run(ws, "get", "--id", gid)
     assert rc2 == 0
     assert gdata["goal"]["status"] == "active"
+
+
+# ——— 依据的两种形态（2026-12-11 审阅后放开）——
+
+def test_propose_without_cognition_ref_but_with_evidence_note(ws: Path) -> None:
+    """⚠️ 审阅修正：目标**不一定**要引用已有认知。
+
+    依据可以来自模型自身知识、外部信息或一个待验证的假设——
+    这些都不是"已有认知节点"，但完全正当。程序检查"有没有说明依据"，
+    不检查"这个方向值不值得做"（那是模型的判断）。
+    """
+    rc, data = _run(ws, "propose", "--title", "基于外部信息的方向",
+                    "--desired-state", "x", "--why-contributes", "y",
+                    "--evidence-basis", "external_info",
+                    "--evidence-note", "来自公开的行业景气度数据，尚未在本库中沉淀为认知",
+                    "--falsifier-or-retire", "z")
+    assert rc == 0, data
+    assert data["ok"] is True
+
+
+def test_propose_hypothesis_basis_allowed(ws: Path) -> None:
+    """探索性假设是正当的目标依据。"""
+    rc, data = _run(ws, "propose", "--title", "待验证的假设",
+                    "--desired-state", "x", "--why-contributes", "y",
+                    "--evidence-basis", "hypothesis",
+                    "--evidence-note", "假设资金行为在特定条件下会反转，尚未验证",
+                    "--falsifier-or-retire", "验证不成立即退役")
+    assert rc == 0, data
+
+
+def test_propose_without_any_basis_rejected(ws: Path) -> None:
+    """既没引用认知、也没说明依据 ⇒ 拒（不许凭空想目标）。"""
+    rc, data = _run(ws, "propose", "--title", "无依据目标",
+                    "--desired-state", "x", "--why-contributes", "y",
+                    "--falsifier-or-retire", "z")
+    assert rc == 2
+    assert "evidence_note" in data.get("error", "")
+
+
+def test_cognition_db_missing_does_not_allow_fake_refs(ws: Path) -> None:
+    """⚠️ 审阅修正：认知库缺失时**不能**静默跳过校验。
+
+    原来"库不存在就跳过"意味着：一旦认知库没装好，任何编造的 nd_xxx 都能通过。
+    ⇒ 现在引用一律不通过，Agent 必须改用 evidence_note 说明依据。
+    """
+    assert not (ws / "data" / "cognition.db").exists()
+    rc, data = _run(ws, "propose", "--title", "假引用",
+                    "--desired-state", "x", "--why-contributes", "y",
+                    "--cognition-refs", "nd_invented_00001",
+                    "--falsifier-or-retire", "z")
+    assert rc == 2
+    assert "不存在的认知" in data.get("error", "")
 
 
 # ——— 认知引用校验 ———
@@ -302,15 +358,20 @@ def test_propose_valid_cognition_ref(ws_with_cog: Path) -> None:
     assert data["goal_id"].startswith("gl_")
 
 
-def test_no_cognition_db_skips_validation(ws: Path) -> None:
-    """认知库文件不存在时跳过校验（不报错）。"""
-    # ws 没有 cognition.db，propose 应该成功
+def test_no_cognition_db_does_not_allow_fake_refs(ws: Path) -> None:
+    """⚠️ 审阅修正：认知库缺失时**不**跳过校验。
+
+    旧行为（"库不存在就跳过"）意味着：一旦认知库没装好，
+    任何编造的 nd_xxx 都能通过——闸门在最需要的时候失效。
+    ⇒ 现在引用一律不通过；Agent 必须改用 evidence_note 说明依据。
+    """
+    assert not (ws / "data" / "cognition.db").exists()
     rc, data = _run(ws, "propose", "--title", "无认知库时创建",
                     "--desired-state", "x", "--why-contributes", "y",
                     "--cognition-refs", "nd_any_random_id",
                     "--falsifier-or-retire", "z")
-    assert rc == 0
-    assert data["ok"] is True
+    assert rc == 2
+    assert "不存在的认知" in data.get("error", "")
 
 
 # ——— revise ———
@@ -329,7 +390,8 @@ def test_revise_nonexistent(ws: Path) -> None:
     assert data["ok"] is False
 
 
-def test_revise_title(ws: Path) -> None:
+def test_revise_title(ws_with_cog: Path) -> None:
+    ws = ws_with_cog
     """revise 修改标题。"""
     _run(ws, "propose", "--title", "旧标题", "--desired-state", "x",
          "--why-contributes", "y", "--cognition-refs", "nd_test001",
@@ -355,7 +417,8 @@ def test_set_status_missing_params(ws: Path) -> None:
     assert data["ok"] is False
 
 
-def test_set_status_invalid_status(ws: Path) -> None:
+def test_set_status_invalid_status(ws_with_cog: Path) -> None:
+    ws = ws_with_cog
     """set_status 非法状态值应失败。"""
     _run(ws, "propose", "--title", "t", "--desired-state", "x",
          "--why-contributes", "y", "--cognition-refs", "nd_test001",
@@ -366,7 +429,8 @@ def test_set_status_invalid_status(ws: Path) -> None:
     assert data["ok"] is False
 
 
-def test_set_status_success(ws: Path) -> None:
+def test_set_status_success(ws_with_cog: Path) -> None:
+    ws = ws_with_cog
     """set_status 正常改状态。"""
     _run(ws, "propose", "--title", "t", "--desired-state", "x",
          "--why-contributes", "y", "--cognition-refs", "nd_test001",
@@ -380,7 +444,8 @@ def test_set_status_success(ws: Path) -> None:
 
 # ——— events ———
 
-def test_events_all(ws: Path) -> None:
+def test_events_all(ws_with_cog: Path) -> None:
+    ws = ws_with_cog
     """events 不带 --id 返回所有事件。"""
     _run(ws, "propose", "--title", "t", "--desired-state", "x",
          "--why-contributes", "y", "--cognition-refs", "nd_test001",
@@ -392,7 +457,8 @@ def test_events_all(ws: Path) -> None:
     assert len(data["events"]) >= 1  # 至少有 propose 事件
 
 
-def test_events_for_goal(ws: Path) -> None:
+def test_events_for_goal(ws_with_cog: Path) -> None:
+    ws = ws_with_cog
     """events 带 --id 过滤。"""
     _run(ws, "propose", "--title", "t", "--desired-state", "x",
          "--why-contributes", "y", "--cognition-refs", "nd_test001",

@@ -58,8 +58,19 @@ def _resolve_config_path() -> Path:
     return _dsh_root() / "config" / "v3.yaml"
 
 
-def _load_root_goal() -> dict[str, Any]:
-    """从 v3.yaml 加载 root_goal 段；读不到就用内置默认值。"""
+def _load_root_goal(*, strict: bool = False) -> dict[str, Any]:
+    """从 v3.yaml 加载 root_goal 段。
+
+    ⚠️ 2026-12-11 审阅修正：根目标是**用户设定的权威状态**，
+    不是"有个默认值就够"的配置项。
+
+    - strict=False（默认，测试/首次部署用）：读不到就用内置默认值。
+    - strict=True（Alpha 正式自主运行用）：读不到就**抛错**，
+      让调用方暂停自主行动并报告问题——**不允许静默替换成默认目标**。
+
+    理由：根目标错了，Agent 会朝错误的方向自主投入资源，
+    而"静默用默认值"让这个错误无法被察觉。
+    """
     config_path = _resolve_config_path()
     if config_path.exists():
         try:
@@ -67,8 +78,16 @@ def _load_root_goal() -> dict[str, Any]:
             root_goal = cfg.get("root_goal")
             if root_goal and root_goal.get("id"):
                 return dict(root_goal)
-        except (yaml.YAMLError, OSError):
-            pass
+        except (yaml.YAMLError, OSError) as exc:
+            if strict:
+                raise GoalError(
+                    f"无法读取权威根目标（{config_path}）：{exc}。"
+                    "请修复配置或恢复该文件；在根目标不可信时不应自主行动") from exc
+    if strict:
+        raise GoalError(
+            f"找不到权威根目标配置（{config_path}）。"
+            "根目标由用户设定，缺失时不得静默套用默认值——"
+            "请恢复该配置，或显式传入 --allow-default-root")
     return dict(_DEFAULT_ROOT_GOAL)
 
 
@@ -79,16 +98,33 @@ def _build_cognition_validators() -> tuple[object, object] | None:
     如果存在，返回 (ref_validator, ref_status) 两个 callable。
     ref_validator: str -> bool（认知 id 是否存在）
     ref_status: str -> str | None（认知的状态：active/candidate/superseded/retired）
+
+    ⚠️ 2026-12-11 审阅修正：认知库缺失时**不能静默跳过校验**。
+    原来"库不存在就跳过"意味着：一旦认知库没装好，任何编造的 nd_xxx 都能通过。
+    ⇒ 现在返回一个"全部判否"的校验器（引用一律不通过），
+    调用方据此要求改用 evidence_note 说明依据——而不是放行假引用。
     """
     cog_path = _resolve_cognition_db()
     if not cog_path.exists():
-        return None
+        def _no_refs(ref_id: str) -> bool:
+            return False
+
+        def _no_status(ref_id: str) -> str | None:
+            return None
+
+        return _no_refs, _no_status
 
     try:
         conn = sqlite3.connect(str(cog_path), timeout=5)
         conn.row_factory = sqlite3.Row
     except sqlite3.Error:
-        return None
+        def _no_refs(ref_id: str) -> bool:
+            return False
+
+        def _no_status(ref_id: str) -> str | None:
+            return None
+
+        return _no_refs, _no_status
 
     def _cache_all() -> dict[str, str]:
         """一次性加载所有认知 id → status，避免逐个查询。"""
@@ -115,10 +151,13 @@ def _build_cognition_validators() -> tuple[object, object] | None:
     return ref_validator, ref_status
 
 
-def _build_store() -> GoalStore:
-    """构造 GoalStore：解析数据库路径、根目标，接入认知校验。"""
+def _build_store(*, strict_root: bool = False) -> GoalStore:
+    """构造 GoalStore：解析数据库路径、根目标，接入认知校验。
+
+    `strict_root=True` 时，权威根目标读不到就抛错（不让 Agent 用默认目标自主行动）。
+    """
     db_path = _resolve_goals_db()
-    root_goal = _load_root_goal()
+    root_goal = _load_root_goal(strict=strict_root)
     store = GoalStore(db_path, root_goal=root_goal)
 
     validators = _build_cognition_validators()
@@ -225,6 +264,10 @@ def _parse_propose(argv: list[str]) -> dict[str, Any]:
             i += 2
         elif argv[i] == "--review-condition" and i + 1 < len(argv):
             params["review_condition"] = argv[i + 1]; i += 2
+        elif argv[i] == "--evidence-basis" and i + 1 < len(argv):
+            params["evidence_basis"] = argv[i + 1]; i += 2
+        elif argv[i] == "--evidence-note" and i + 1 < len(argv):
+            params["evidence_note"] = argv[i + 1]; i += 2
         elif argv[i] == "--activate":
             params["activate"] = True; i += 1
         else:
@@ -259,6 +302,10 @@ def _parse_revise(argv: list[str]) -> dict[str, Any]:
             i += 2
         elif argv[i] == "--review-condition" and i + 1 < len(argv):
             params["review_condition"] = argv[i + 1]; i += 2
+        elif argv[i] == "--evidence-basis" and i + 1 < len(argv):
+            params["evidence_basis"] = argv[i + 1]; i += 2
+        elif argv[i] == "--evidence-note" and i + 1 < len(argv):
+            params["evidence_note"] = argv[i + 1]; i += 2
         elif argv[i] == "--reason" and i + 1 < len(argv):
             params["reason"] = argv[i + 1]; i += 2
         else:
@@ -314,7 +361,7 @@ def _parse_injection(argv: list[str]) -> dict[str, Any]:
 
 def _cmd_list(params: dict[str, Any]) -> int:
     """列出目标。"""
-    store = _build_store()
+    store = _build_store(strict_root=params.get("strict_root", False))
     status_list = params.get("status")
     limit = params.get("limit", 50)
 
@@ -344,7 +391,7 @@ def _cmd_get(params: dict[str, Any]) -> int:
     if not goal_id:
         return _fail("缺少必需参数 --id")
 
-    store = _build_store()
+    store = _build_store(strict_root=params.get("strict_root", False))
     goal = store.goal(goal_id)
     if not goal:
         return _fail(f"目标不存在: {goal_id}")
@@ -370,7 +417,7 @@ def _cmd_search(params: dict[str, Any]) -> int:
     limit = params.get("limit", 10)
     keywords = [kw.lower() for kw in query.split() if kw]
 
-    store = _build_store()
+    store = _build_store(strict_root=params.get("strict_root", False))
     # 取所有非 retired 目标做内存过滤（数据量小，足够）
     candidates = store.goals(status=None, limit=500)
     matches: list[dict] = []
@@ -398,7 +445,7 @@ def _cmd_propose(params: dict[str, Any]) -> int:
     if missing:
         return _fail(f"缺少必需参数: {missing}")
 
-    store = _build_store()
+    store = _build_store(strict_root=params.get("strict_root", False))
     try:
         goal_id = store.propose(
             title=params["title"],
@@ -410,6 +457,8 @@ def _cmd_propose(params: dict[str, Any]) -> int:
             uncertainty=params.get("uncertainty", ""),
             dependencies=params.get("dependencies", []),
             review_condition=params.get("review_condition", ""),
+            evidence_basis=params.get("evidence_basis", ""),
+            evidence_note=params.get("evidence_note", ""),
             activate=params.get("activate", False),
         )
         _ok({"goal_id": goal_id})
@@ -424,7 +473,7 @@ def _cmd_revise(params: dict[str, Any]) -> int:
     if not goal_id:
         return _fail("缺少必需参数 --id")
 
-    store = _build_store()
+    store = _build_store(strict_root=params.get("strict_root", False))
     # 检查目标是否存在
     if not store.goal(goal_id):
         return _fail(f"目标不存在: {goal_id}")
@@ -440,7 +489,7 @@ def _cmd_revise(params: dict[str, Any]) -> int:
         val = params.get(list_key)
         if val is not None:
             kwargs[list_key] = val
-    for str_key in ("review_condition",):
+    for str_key in ("review_condition", "evidence_basis", "evidence_note"):
         val = params.get(str_key)
         if val is not None:
             kwargs[str_key] = val
@@ -464,7 +513,7 @@ def _cmd_set_status(params: dict[str, Any]) -> int:
     if status not in STATUSES:
         return _fail(f"未知状态 {status}（允许：{STATUSES}）")
 
-    store = _build_store()
+    store = _build_store(strict_root=params.get("strict_root", False))
     if not store.goal(goal_id):
         return _fail(f"目标不存在: {goal_id}")
 
@@ -477,11 +526,92 @@ def _cmd_set_status(params: dict[str, Any]) -> int:
         return _fail(str(e))
 
 
+def _parse_reparent(argv: list[str]) -> dict[str, Any]:
+    """解析 reparent 子命令参数。"""
+    params: dict[str, Any] = {}
+    i = 0
+    while i < len(argv):
+        if argv[i] == "--id" and i + 1 < len(argv):
+            params["id"] = argv[i + 1]; i += 2
+        elif argv[i] == "--parent-ids" and i + 1 < len(argv):
+            val = argv[i + 1]
+            # 空字符串表示"清空父目标"——要能和"没传"区分开。
+            params["parent_ids"] = [s.strip() for s in val.split(",") if s.strip()] if val else []
+            i += 2
+        elif argv[i] == "--reason" and i + 1 < len(argv):
+            params["reason"] = argv[i + 1]; i += 2
+        else:
+            i += 1
+    return params
+
+
+def _cmd_reparent(params: dict[str, Any]) -> int:
+    """改变目标的父目标集合（重组目标结构）。"""
+    goal_id = params.get("id")
+    if not goal_id:
+        return _fail("缺少必需参数 --id")
+    if "parent_ids" not in params:
+        return _fail("缺少必需参数 --parent-ids（传空字符串表示清空父目标）")
+
+    store = _build_store(strict_root=params.get("strict_root", False))
+    if not store.goal(goal_id):
+        return _fail(f"目标不存在: {goal_id}")
+    try:
+        goal = store.reparent(goal_id, parent_ids=params["parent_ids"],
+                              reason=params.get("reason", ""))
+        _ok({"goal": goal})
+        return 0
+    except GoalError as e:
+        return _fail(str(e))
+
+
+def _parse_merge(argv: list[str]) -> dict[str, Any]:
+    """解析 merge 子命令参数。"""
+    params: dict[str, Any] = {}
+    i = 0
+    while i < len(argv):
+        if argv[i] == "--ids" and i + 1 < len(argv):
+            val = argv[i + 1]
+            params["ids"] = [s.strip() for s in val.split(",") if s.strip()] if val else []
+            i += 2
+        elif argv[i] == "--into" and i + 1 < len(argv):
+            params["into"] = argv[i + 1]; i += 2
+        elif argv[i] == "--reason" and i + 1 < len(argv):
+            params["reason"] = argv[i + 1]; i += 2
+        else:
+            i += 1
+    return params
+
+
+def _cmd_merge(params: dict[str, Any]) -> int:
+    """把若干目标合并进另一个目标（源目标退役，保留记录）。"""
+    ids = params.get("ids") or []
+    into = params.get("into")
+    if not ids:
+        return _fail("缺少必需参数 --ids（要合并的目标 id，逗号分隔）")
+    if not into:
+        return _fail("缺少必需参数 --into（合并到的目标 id）")
+
+    store = _build_store(strict_root=params.get("strict_root", False))
+    if not store.goal(into):
+        return _fail(f"目标不存在: {into}")
+    missing = [i for i in ids if not store.goal(i)]
+    if missing:
+        return _fail(f"目标不存在: {missing}")
+    try:
+        store.merge(ids, into=into, reason=params.get("reason", ""))
+        _ok({"into": into, "merged": ids,
+             "goals": [store.goal(i) for i in ids]})
+        return 0
+    except GoalError as e:
+        return _fail(str(e))
+
+
 def _cmd_events(params: dict[str, Any]) -> int:
     """目标演化事件流。"""
     goal_id = params.get("id")
     limit = params.get("limit", 50)
-    store = _build_store()
+    store = _build_store(strict_root=params.get("strict_root", False))
     events = store.events(goal_id=goal_id, limit=limit)
     _ok({"events": events})
     return 0
@@ -491,7 +621,7 @@ def _cmd_injection(params: dict[str, Any]) -> int:
     """取上下文注入块（分层激活用）。"""
     budget_tokens = params.get("budget_tokens", 1500)
     max_goals = params.get("max_goals", 6)
-    store = _build_store()
+    store = _build_store(strict_root=params.get("strict_root", False))
     result = store.injection(budget_tokens=budget_tokens, max_goals=max_goals)
     _ok(result)
     return 0
@@ -508,6 +638,8 @@ _SUBCOMMANDS: dict[str, tuple] = {
     "set_status":(_parse_set_status,_cmd_set_status),
     "events":    (_parse_events,    _cmd_events),
     "injection": (_parse_injection, _cmd_injection),
+    "reparent":  (_parse_reparent,  _cmd_reparent),
+    "merge":     (_parse_merge,     _cmd_merge),
 }
 
 
@@ -523,18 +655,26 @@ def main(argv: list[str] | None = None) -> int:
     if argv is None:
         argv = sys.argv[1:]
 
+    # ⚠️ 全局开关：--strict-root 让"权威根目标读不到"变成显式失败。
+    #    Alpha 正式自主运行必须用它（读不到根目标就不该自主行动）；
+    #    测试与首次部署用默认的宽松模式。
+    strict_root = "--strict-root" in argv
+    argv = [a for a in argv if a != "--strict-root"]
+
     if not argv:
         return _fail("缺少子命令。可用：list / get / search / propose / revise / "
-                     "set_status / events / injection")
+                     "set_status / events / injection / reparent / merge")
 
     sub = argv[0]
     if sub not in _SUBCOMMANDS:
         return _fail(f"未知子命令: {sub}。可用：list / get / search / propose / revise / "
-                     f"set_status / events / injection")
+                     f"set_status / events / injection / reparent / merge")
 
     parse_fn, cmd_fn = _SUBCOMMANDS[sub]
     try:
         params = parse_fn(argv[1:])
+        # 全局开关对所有子命令生效（读权威根目标，缺了就显式失败）。
+        params["strict_root"] = strict_root
         return cmd_fn(params)
     except (ValueError, TypeError) as e:
         return _fail(f"参数解析错误: {e}")

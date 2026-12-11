@@ -30,6 +30,7 @@ CREATE TABLE IF NOT EXISTS goals(
   cognition_refs TEXT NOT NULL, falsifier_or_retire TEXT NOT NULL,
   uncertainty TEXT, dependencies TEXT, review_condition TEXT,
   expected_cost TEXT, priority_rationale TEXT,
+  evidence_basis TEXT, evidence_note TEXT,
   status TEXT NOT NULL DEFAULT 'proposed', revision INTEGER NOT NULL DEFAULT 1,
   last_review_at TEXT, created_at TEXT NOT NULL, updated_at TEXT NOT NULL);
 CREATE INDEX IF NOT EXISTS idx_goals_status ON goals(status);
@@ -50,6 +51,22 @@ CREATE INDEX IF NOT EXISTS idx_tasks_status ON tasks(status);
 STATUSES = ("proposed", "active", "blocked", "suspended", "achieved", "retired")
 ACTIONS = ("propose", "activate", "suspend", "block", "resume", "achieve", "retire",
            "decompose", "merge", "review", "revise", "reparent")
+
+# ── 目标依据的四种来源（2026-12-11 审阅后放开）────────────────────────
+#
+# 原来只有一种：必须引用 A 里的真实认知节点（cognition_refs）。
+# 那条闸门防的是**引用幻觉**（凭空编一个 nd_xxx），但它连坐了正常探索：
+# 一个方向可能来自模型自身的知识、外部信息，或一个尚未验证的假设——
+# 这些都不是"已有认知节点"，却是完全正当的目标来源。
+#
+# ⇒ 拆成两类处理：
+#   1. **引用了具体认知 id** ⇒ 程序必须验它真实存在（防幻觉，不放松）。
+#   2. **没有引用 id** ⇒ 必须用自然语言说明依据（evidence_note），
+#      程序检查"有没有说明"，但不检查"这个方向值不值得做"——
+#      那是模型的判断，不是程序能验的。
+#
+# 依据类型（evidence_basis）只是给模型和读者看的分类，不构成硬约束。
+EVIDENCE_BASES = ("cognition", "model_knowledge", "external_info", "hypothesis")
 
 
 def _now() -> str:
@@ -72,6 +89,7 @@ class GoalStore:
         self._conn.row_factory = sqlite3.Row
         self._conn.executescript(SCHEMA)
         self._conn.execute("PRAGMA journal_mode=WAL")
+        self._migrate_columns()
         self._conn.commit()
         if not root_goal.get("id"):
             raise GoalError("根目标必须有 id")
@@ -98,21 +116,38 @@ class GoalStore:
                 parent_ids: Iterable[str] = (), uncertainty: str = "",
                 dependencies: Iterable[str] = (), review_condition: str = "",
                 expected_cost: str = "", priority_rationale: str = "",
+                evidence_basis: str = "", evidence_note: str = "",
                 activate: bool = False, purpose: str = "investigate") -> str:
-        """提出派生目标。缺贡献路径/认知引用/退役条件 → 直接拒（不是警告）。
+        """提出派生目标。缺贡献路径/退役条件/依据说明 → 直接拒（不是警告）。
 
         `purpose` 决定**认知引用的状态门槛**（修 B05）：
           "investigate"（默认）——研究/验证一个假设。允许引用 candidate 认知：
             ✓ 因为存在尚未验证的假设，所以建立研究目标去验证它
           "act"——据以决策/交易。只允许 active 认知：
             ✗ 不允许因为存在一个候选假设，就把它当作已经成立的认识采取行动
+
+        **依据的两种形态**（2026-12-11 审阅后放开，见 EVIDENCE_BASES）：
+          - 给了 cognition_refs ⇒ 程序**必须**验每个 id 真实存在（防幻觉，不放松）
+          - 没给 cognition_refs ⇒ 必须给 evidence_note 说明依据
+            （模型知识 / 外部信息 / 探索性假设都可以）
+        程序检查"有没有说明依据"，**不检查**"这个方向值不值得做"——后者是模型的判断。
         """
         missing = [k for k, v in (("why_contributes", why_contributes),
                                   ("falsifier_or_retire", falsifier_or_retire)) if not (v or "").strip()]
         refs = [r for r in cognition_refs if r]
         if missing:
             raise GoalError(f"无效目标：缺少 {missing}；目标必须能说明「为什么值得做」和「何时该退」")
-        self._validate_cognition_refs(refs, purpose=purpose)
+        # 给了 id 就严格验（防引用幻觉）；没给 id 就要求说明依据（不逼它用已有认知）。
+        if refs:
+            self._validate_cognition_refs(refs, purpose=purpose)
+        elif not (evidence_note or "").strip():
+            raise GoalError(
+                "无效目标：既没有引用任何认知，也没有说明依据（evidence_note）。"
+                "目标必须建立在某种依据上——可以引用已有的认知 id，"
+                "也可以说明它来自模型自身知识、外部信息或一个待验证的假设")
+        basis = (evidence_basis or ("cognition" if refs else "")).strip()
+        if basis and basis not in EVIDENCE_BASES:
+            raise GoalError(f"未知依据类型 {basis!r}（允许：{', '.join(EVIDENCE_BASES)}）")
         parents = [p for p in parent_ids if p]
         for p in parents:
             if not self.goal(p):
@@ -123,12 +158,13 @@ class GoalStore:
             self._conn.execute(
                 "INSERT INTO goals(id,root_id,parent_ids,title,desired_state,why_contributes,"
                 "cognition_refs,falsifier_or_retire,uncertainty,dependencies,review_condition,"
-                "expected_cost,priority_rationale,status,revision,created_at,updated_at)"
-                " VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,1,?,?)",
+                "expected_cost,priority_rationale,evidence_basis,evidence_note,"
+                "status,revision,created_at,updated_at)"
+                " VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,1,?,?)",
                 (gid, self._root["id"], json.dumps(parents, ensure_ascii=False), title,
                  desired_state, why_contributes, json.dumps(refs, ensure_ascii=False),
                  falsifier_or_retire, uncertainty, json.dumps(list(dependencies), ensure_ascii=False),
-                 review_condition, expected_cost, priority_rationale,
+                 review_condition, expected_cost, priority_rationale, basis, evidence_note,
                  "active" if activate else "proposed", now, now))
         self._log(gid, "propose", priority_rationale or why_contributes, refs)
         if parents:
@@ -175,10 +211,12 @@ class GoalStore:
         """校验认知引用：存在性 + 状态门槛。与 propose / revise 共用同一口径。
 
         不另写一套口径——所有路径（提出、修订）都走这里。
+
+        ⚠️ 2026-12-11：调用方负责决定"要不要有引用"（有 id 就必须验真，
+        没 id 就要求写 evidence_note）。这里**只管验 id**，不再要求非空。
         """
         if not refs:
-            raise GoalError("无效目标：cognition_refs 为空——目标必须引用 A 的认知，"
-                            "否则就是模型凭空想出来的任务清单")
+            return
         if self.ref_validator is not None:
             bad = [r for r in refs if not self.ref_validator(r)]
             if bad:
@@ -214,12 +252,16 @@ class GoalStore:
     def revise(self, goal_id, *, title=None, desired_state=None, why_contributes=None,
                falsifier_or_retire=None, cognition_refs=None, uncertainty=None,
                dependencies=None, review_condition=None, expected_cost=None,
+               evidence_basis=None, evidence_note=None,
                reason="", evidence_refs=()) -> dict:
         """修订一个已有目标的可变字段。至少提供一个要改的字段。
 
         cognition_refs 给了就**替换**（不是追加），且会经过与 propose 相同的
         引用校验（purpose="investigate" 口径，允许 active + candidate）。
         已退役目标不能修订（与 set_status 一致：退役不复活）。
+
+        ⚠️ 2026-12-11：修订 cognition_refs 时如果**清空**了引用，
+        目标就必须还有别的依据说明（evidence_note），否则它会变成无依据的目标。
         """
         # 1. 收集要改的字段——纯文本字段直接入 updates，JSON 字段先序列化
         updates: dict[str, Any] = {}
@@ -228,7 +270,9 @@ class GoalStore:
                          ("falsifier_or_retire", falsifier_or_retire),
                          ("uncertainty", uncertainty),
                          ("review_condition", review_condition),
-                         ("expected_cost", expected_cost)):
+                         ("expected_cost", expected_cost),
+                         ("evidence_basis", evidence_basis),
+                         ("evidence_note", evidence_note)):
             if val is not None:
                 updates[key] = val
         if dependencies is not None:
@@ -249,6 +293,19 @@ class GoalStore:
             raise GoalError(f"未知目标: {goal_id}")
         if row["status"] == "retired":
             raise GoalError("已退役目标不能复活；请新建目标并注明替代关系")
+
+        # 2b. 修订后目标必须仍有依据。
+        # ⚠️ 清空 cognition_refs 会让原本"有依据"的目标变成无依据——
+        #    所以清空引用时必须同时给 evidence_note（或别的依据说明）。
+        final_refs = (new_cognition_refs if cognition_refs is not None
+                      else list(row.get("cognition_refs") or []))
+        final_note = (evidence_note if evidence_note is not None
+                      else (row.get("evidence_note") or ""))
+        if not final_refs and not final_note.strip():
+            raise GoalError(
+                "无效修订：清空认知引用后目标将没有任何依据说明。"
+                "要么保留/补充 cognition_refs，要么给出 evidence_note "
+                "（依据可以来自模型知识、外部信息或一个待验证的假设）")
 
         # 3. 写库：revision +1，刷新 updated_at
         updates["revision"] = row["revision"] + 1
@@ -373,24 +430,37 @@ class GoalStore:
 
         没有激活目标时**就是只有根目标**——空不是缺陷，"今天没有值得推进的目标"
         是允许的结论（§9.3）。
+
+        ⚠️ 2026-12-11 审阅修正：**根目标与动态目标分支必须分开**。
+
+        根目标是用户设定的权威状态，**始终可见**；动态分支是会变的东西
+        （新目标提出、目标退役、分支切换）。把两者混在一段文本里，
+        DSH 侧就没法判断"该保留哪部分"——一旦目标集合变化，
+        根目标也会跟着旧批次一起被替换掉，这正是"没有 active 目标时
+        连根目标都不注入"的根因。
+
+        ⇒ 返回值分开给：
+          root_text     —— 权威部分，永不替换
+          branch_text   —— 动态部分，状态一变就整体替换
+          state_version —— 目标库的权威版本号（变了就说明该换分支了）
         """
         budget = max(200, int(budget_tokens))
-        lines = [f"## 根目标：{self._root.get('id')}"]
+        root_lines = [f"## 根目标：{self._root.get('id')}"]
         metric = self._root.get("metric")
         if metric:
-            lines.append(f"- 度量：{metric}；aspiration：{self._root.get('aspiration') or '未设（只记实际值）'}")
+            root_lines.append(f"- 度量：{metric}；aspiration：{self._root.get('aspiration') or '未设（只记实际值）'}")
         if self._root.get("account"):
-            lines.append(f"- 账户：{self._root['account']}（模拟）")
+            root_lines.append(f"- 账户：{self._root['account']}（模拟）")
+        root_text = "\n".join(root_lines)
 
-        active = [g for g in self.goals(status="active") if g["id"] in
-                  {x["id"] for x in self.goals(status="active")}]
-        # 先按"有父在活跃集合中"排（自上而下），保证注入的是主干而不是散点
+        branch_lines = ["## 当前目标分支（你自己提出并维护的）"]
+        active = self.goals(status="active")
         active_ids = {g["id"] for g in active}
+        # 先按"有父在活跃集合中"排（自上而下），保证注入的是主干而不是散点
         roots_first = sorted(active, key=lambda g: (
             0 if not [p for p in (g["parent_ids"] or []) if p in active_ids] else 1,
             g["updated_at"] or ""))
-        lines.append("\n## 当前目标分支（你自己提出并维护的）")
-        used = estimate_tokens("\n".join(lines))
+        used = estimate_tokens(root_text) + estimate_tokens("\n".join(branch_lines))
         shown = 0
         for g in roots_first:
             indent = "  " * len([p for p in (g["parent_ids"] or []) if p in active_ids])
@@ -399,17 +469,73 @@ class GoalStore:
             cost = estimate_tokens(block)
             if used + cost > budget or shown >= max_goals:
                 break
-            lines.append(block)
+            branch_lines.append(block)
             used += cost
             shown += 1
         if shown == 0:
-            lines.append("- （当前无激活目标；如果没有值得推进的事，就保持空并休眠，"
-                         "不要为表现主动而造目标）")
-        text = "\n".join(lines)
-        return {"text": text, "used_tokens": estimate_tokens(text),
-                "budget_tokens": budget, "goals_shown": shown}
+            branch_lines.append("- （当前无激活目标；这恰恰是重新思考方向的时候——"
+                                "根目标始终在上面。可以从根目标出发提出新方向，"
+                                "也可以判断现在没有值得做的事）")
+        branch_text = "\n".join(branch_lines)
+        text = f"{root_text}\n\n{branch_text}"
+        return {
+            "text": text,
+            "root_text": root_text,
+            "branch_text": branch_text,
+            "used_tokens": estimate_tokens(text),
+            "budget_tokens": budget,
+            "goals_shown": shown,
+            "state_version": self.state_version(),
+        }
+
+    def state_version(self) -> str:
+        """目标库的权威状态版本号。
+
+        ## 为什么需要它
+
+        目标状态**时效性很强**：同一个目标从 active 变 retired，
+        模型上下文里的旧注入如果还写着 active，那就是**错的**。
+
+        与系统 A 的记忆不同——记忆是"召回相关的旧经历"，新旧有交集是合理的；
+        目标是"当前应该推进什么"，**库是唯一权威**。
+
+        ⇒ DSH 侧不需要再靠"新旧 id 有没有交集"来判断该不该替换，
+        只要版本号变了就整体替换当前目标分支。机制反而更简单。
+
+        版本号 = 最近一次目标变更的事件 id + 计数（事件流是 append-only 的，
+        所以最新事件的 id 单调反映状态变化）。
+        """
+        row = self._conn.execute(
+            "SELECT id FROM goal_events ORDER BY at DESC, rowid DESC LIMIT 1").fetchone()
+        last_id = row["id"] if row else "none"
+        count = self._conn.execute("SELECT COUNT(*) FROM goal_events").fetchone()[0]
+        return f"{last_id}:{count}"
 
     # ---------------- 内部 ----------------
+    def _migrate_columns(self) -> None:
+        """给已有的 goals 表补上后加的列。
+
+        ## 为什么需要
+
+        `CREATE TABLE IF NOT EXISTS` **不会**给已存在的表加新列。
+        所以 2026-12-11 加的 evidence_basis / evidence_note 两列，
+        在既有库（~/.dsh-v3/data/goals.db、小白马那份）上不会自动出现
+        ⇒ 之后 INSERT 会报 "table goals has no column named evidence_basis"。
+
+        ⇒ 这里做一次幂等的补列（ADD COLUMN 在已存在时会报错，忽略即可）。
+        """
+        try:
+            existing = {r["name"] for r in self._conn.execute("PRAGMA table_info(goals)")}
+        except sqlite3.Error:
+            return
+        for name, decl in (("evidence_basis", "TEXT"), ("evidence_note", "TEXT")):
+            if name in existing:
+                continue
+            try:
+                self._conn.execute(f"ALTER TABLE goals ADD COLUMN {name} {decl}")
+            except sqlite3.Error:
+                pass          # 已被别的进程加过——忽略
+
     def _log(self, goal_id: str, action: str, reason: str = "",
              cognition_refs: Iterable[str] = (), evidence_refs: Iterable[str] = ()) -> None:
         if action not in ACTIONS:

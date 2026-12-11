@@ -40,7 +40,10 @@ def test_invalid_goal_rejected(goals: GoalStore) -> None:
     with pytest.raises(GoalError) as e2:
         goals.propose(title="x", desired_state="y", why_contributes="贡献",
                       cognition_refs=[], falsifier_or_retire="z")
-    assert "cognition_refs" in str(e2.value)   # 不许凭空想目标
+    # 2026-12-11 审阅后：目标**不一定**要引用已有认知，
+    # 但必须说明某种依据（认知 id / 模型知识 / 外部信息 / 待验证假设）。
+    # ⇒ 这里拒的是"既没引用也没说明依据"。
+    assert "evidence_note" in str(e2.value)
 
     with pytest.raises(GoalError) as e3:
         goals.propose(title="x", desired_state="y", why_contributes="贡献",

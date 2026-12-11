@@ -104,13 +104,14 @@ def test_plan_goals_enforces_gates(env) -> None:
                      {"title": "识别卖压代理", "desired_state": "能提前识别",
                       "why_contributes": "卖压识别→减少回撤→提高净收益",
                       "cognition_refs": [nd], "falsifier_or_retire": "三季无增量"},
-                     {"title": "无认知引用的目标", "desired_state": "x",
+                     {"title": "无依据说明的目标", "desired_state": "x",
                       "why_contributes": "y", "cognition_refs": [],
                       "falsifier_or_retire": "z"},
                  ]}))
     out = rt.plan_goals(situation="承接不足")
     assert len(out["created"]) == 1
-    assert out["rejected"] and "cognition_refs" in out["rejected"][0]["why"]
+    # 2026-12-11 审阅后：目标不一定非要引用已有认知，但必须说明依据。
+    assert out["rejected"] and "evidence_note" in out["rejected"][0]["why"]
     assert goals.goal(out["created"][0])["status"] == "active"
 
 
