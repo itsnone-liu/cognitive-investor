@@ -249,7 +249,10 @@ SYSTEM = """你在为一个持续演化的研究型 agent 选择**本轮该推�
 1. **不要只按"哪个有现成任务"来选**。续跑成本低只是执行成本，
    不等于方向有价值。
 2. **必须给出理由**，理由要指向"这件事对根本目标的价值"，不是"它最容易做"。
-3. 如果选 "explore"，新方向必须能用现有数据/工具回答——不能是要新数据源的空想。
+3. 如果选 "explore"，新方向**可以**需要尚未拥有的数据或工具资源；
+   但如果它需要**外部成本或授权**（购买数据、扩大权限、增加服务器），
+   请通过 new_goal.resource_need 字段说明缺什么——那是"资源申请"而不是
+   "研究方向"，会走 resource_request 通道由用户批准。
 4. 只输出 JSON。
 
 ## 输出格式
@@ -259,7 +262,8 @@ SYSTEM = """你在为一个持续演化的研究型 agent 选择**本轮该推�
  "reason": "<为什么这个方向值得做，一到三句，要指向价值而非难度>",
  "alternatives": [{"goal_id": "...", "why_not": "<为什么没选它>"}],
  "new_goal": {"title": "...", "desired_state": "...", "why_contributes": "...",
-              "cognition_refs": ["nd_..."], "falsifier_or_retire": "..."}}
+              "cognition_refs": ["nd_..."], "falsifier_or_retire": "...",
+              "resource_need": "（可选）描述这个方向缺什么外部资源/授权"}}
 
 （new_goal 只在 action="explore" 时需要。）"""
 
@@ -272,13 +276,15 @@ def choose_goal(facts: list[GoalFacts], *, llm: LLM,
     模型输出无效时（动作非法 / 选了不存在的目标），
     返回的 decision.rejected 会说明原因，调用方据此回退。
     """
-    if not facts:
-        return GoalDecision(action="stop", reason="没有候选目标")
     known = {f.goal_id for f in facts}
+    if facts:
+        facts_text = json.dumps([f.as_dict() for f in facts], ensure_ascii=False, indent=1)
+    else:
+        facts_text = "当前没有活跃的候选目标。"
     prompt = (
         f"{SYSTEM}\n\n## 根本目标\n{json.dumps(root_goal or {}, ensure_ascii=False)}\n\n"
         f"## 候选目标与事实\n"
-        + json.dumps([f.as_dict() for f in facts], ensure_ascii=False, indent=1)
+        + facts_text
         + "\n\n只输出 JSON："
     )
     text, usage = llm(prompt)
@@ -318,12 +324,18 @@ def decide_next_goal(goals: GoalStore, *, llm: LLM, cog: Any = None,
     """
     facts = gather_facts(goals, cog=cog, statuses=statuses)
     decision = choose_goal(facts, llm=llm, root_goal=root_goal or goals.root())
-    if decision.rejected and facts:
-        # 兜底：模型输出无效时退回第一个候选（异常路径，不是常规路径）
-        decision.action = "continue"
-        decision.goal_id = facts[0].goal_id
-        decision.reason = (f"模型决定无效（{'；'.join(decision.rejected)}），"
-                           f"回退到第一个候选")
+    if decision.rejected:
+        if facts:
+            # 兜底：模型输出无效时退回第一个候选（异常路径，不是常规路径）
+            decision.action = "continue"
+            decision.goal_id = facts[0].goal_id
+            decision.reason = (f"模型决定无效（{'；'.join(decision.rejected)}），"
+                               f"回退到第一个候选")
+        else:
+            # 无候选可回退 → 停止，由调用方决定后续策略
+            decision.action = "stop"
+            decision.reason = (f"模型决定无效（{'；'.join(decision.rejected)}），"
+                               f"无候选目标可回退")
     return decision, facts
 
 

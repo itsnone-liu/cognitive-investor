@@ -1,0 +1,548 @@
+"""系统 B 目标层的 JSON CLI 契约层：供 DSH 侧 Agent 通过 execFile 调用。
+
+设计判据：
+- DSH 侧只做薄适配（execFile + JSON.parse），业务逻辑全部留在 Python 侧。
+- **成功时 stdout 只输出一个 JSON 对象**，退出码 0。
+- **失败时 stdout 输出 {"ok":false,"error":"..."}**，退出码 2。
+  traceback 如需保留，打到 stderr——**绝对不把 traceback 打到 stdout**。
+- 所有闸门（贡献路径/认知引用/退役条件）、环检测、状态合法性校验，
+  全部复用 ci/v3/goals.py 的 GoalStore 已有方法。
+
+用法：python3 -m ci.v3.goal_cli <子命令> [--参数 值] [--json]
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import sqlite3
+import sys
+import traceback
+from pathlib import Path
+from typing import Any
+
+import yaml
+
+from ci.v3.goals import GoalError, GoalStore
+
+STATUSES = ("proposed", "active", "blocked", "suspended", "achieved", "retired")
+
+# ——— 内置根目标默认值（与 workspace.py DEFAULT_CONFIG 保持一致） ———
+_DEFAULT_ROOT_GOAL: dict[str, Any] = {
+    "id": "improve_long_term_net_return",
+    "metric": "net_NAV_CAGR",
+    "aspiration": None,
+    "account": "alpha",
+}
+
+
+def _dsh_root() -> Path:
+    """DSH V3 根目录：${DSH_V3_ROOT:-~/.dsh-v3}"""
+    return Path(os.environ.get("DSH_V3_ROOT", os.path.expanduser("~/.dsh-v3")))
+
+
+def _resolve_goals_db() -> Path:
+    """解析数据库路径。CI_GOALS_DB 优先；否则用 DSH V3 默认路径。"""
+    if "CI_GOALS_DB" in os.environ:
+        return Path(os.environ["CI_GOALS_DB"])
+    return _dsh_root() / "data" / "goals.db"
+
+
+def _resolve_cognition_db() -> Path:
+    """认知库路径：${DSH_V3_ROOT:-~/.dsh-v3}/data/cognition.db"""
+    return _dsh_root() / "data" / "cognition.db"
+
+
+def _resolve_config_path() -> Path:
+    """v3 配置路径：${DSH_V3_ROOT:-~/.dsh-v3}/config/v3.yaml"""
+    return _dsh_root() / "config" / "v3.yaml"
+
+
+def _load_root_goal() -> dict[str, Any]:
+    """从 v3.yaml 加载 root_goal 段；读不到就用内置默认值。"""
+    config_path = _resolve_config_path()
+    if config_path.exists():
+        try:
+            cfg = yaml.safe_load(config_path.read_text(encoding="utf-8")) or {}
+            root_goal = cfg.get("root_goal")
+            if root_goal and root_goal.get("id"):
+                return dict(root_goal)
+        except (yaml.YAMLError, OSError):
+            pass
+    return dict(_DEFAULT_ROOT_GOAL)
+
+
+def _build_cognition_validators() -> tuple[object, object] | None:
+    """构造认知引用校验器（存在性 + 状态）。
+
+    如果认知库文件不存在，返回 None（跳过校验）。
+    如果存在，返回 (ref_validator, ref_status) 两个 callable。
+    ref_validator: str -> bool（认知 id 是否存在）
+    ref_status: str -> str | None（认知的状态：active/candidate/superseded/retired）
+    """
+    cog_path = _resolve_cognition_db()
+    if not cog_path.exists():
+        return None
+
+    try:
+        conn = sqlite3.connect(str(cog_path), timeout=5)
+        conn.row_factory = sqlite3.Row
+    except sqlite3.Error:
+        return None
+
+    def _cache_all() -> dict[str, str]:
+        """一次性加载所有认知 id → status，避免逐个查询。"""
+        try:
+            rows = conn.execute("SELECT id, status FROM nodes")
+            return {r["id"]: r["status"] for r in rows}
+        except sqlite3.Error:
+            return {}
+
+    _cache: dict[str, str] | None = None
+
+    def _get_cache() -> dict[str, str]:
+        nonlocal _cache
+        if _cache is None:
+            _cache = _cache_all()
+        return _cache
+
+    def ref_validator(ref_id: str) -> bool:
+        return ref_id in _get_cache()
+
+    def ref_status(ref_id: str) -> str | None:
+        return _get_cache().get(ref_id)
+
+    return ref_validator, ref_status
+
+
+def _build_store() -> GoalStore:
+    """构造 GoalStore：解析数据库路径、根目标，接入认知校验。"""
+    db_path = _resolve_goals_db()
+    root_goal = _load_root_goal()
+    store = GoalStore(db_path, root_goal=root_goal)
+
+    validators = _build_cognition_validators()
+    if validators is not None:
+        store.ref_validator = validators[0]
+        store.ref_status = validators[1]
+
+    return store
+
+
+# ——— JSON 输出工具 ———
+
+def _ok(data: dict[str, Any]) -> None:
+    """输出成功 JSON 到 stdout。"""
+    data["ok"] = True
+    sys.stdout.write(json.dumps(data, ensure_ascii=False))
+    sys.stdout.write("\n")
+
+
+def _fail(message: str, *, exc_info: bool = False) -> int:
+    """输出错误 JSON 到 stdout，traceback 到 stderr。返回退出码 2。"""
+    sys.stdout.write(json.dumps({"ok": False, "error": message}, ensure_ascii=False))
+    sys.stdout.write("\n")
+    if exc_info:
+        traceback.print_exc(file=sys.stderr)
+    return 2
+
+
+# ——— 参数解析 ———
+
+def _parse_list(argv: list[str]) -> dict[str, Any]:
+    """解析 list 子命令参数。"""
+    params: dict[str, Any] = {}
+    i = 0
+    while i < len(argv):
+        if argv[i] == "--status" and i + 1 < len(argv):
+            params["status"] = [s.strip() for s in argv[i + 1].split(",") if s.strip()]
+            i += 2
+        elif argv[i] == "--limit" and i + 1 < len(argv):
+            params["limit"] = int(argv[i + 1])
+            i += 2
+        elif argv[i].startswith("--"):
+            i += 1  # 跳过未知参数
+        else:
+            i += 1
+    return params
+
+
+def _parse_get(argv: list[str]) -> dict[str, Any]:
+    """解析 get 子命令参数。"""
+    params: dict[str, Any] = {}
+    i = 0
+    while i < len(argv):
+        if argv[i] == "--id" and i + 1 < len(argv):
+            params["id"] = argv[i + 1]
+            i += 2
+        else:
+            i += 1
+    return params
+
+
+def _parse_search(argv: list[str]) -> dict[str, Any]:
+    """解析 search 子命令参数。"""
+    params: dict[str, Any] = {}
+    i = 0
+    while i < len(argv):
+        if argv[i] == "--query" and i + 1 < len(argv):
+            params["query"] = argv[i + 1]
+            i += 2
+        elif argv[i] == "--limit" and i + 1 < len(argv):
+            params["limit"] = int(argv[i + 1])
+            i += 2
+        else:
+            i += 1
+    return params
+
+
+def _parse_propose(argv: list[str]) -> dict[str, Any]:
+    """解析 propose 子命令参数。"""
+    params: dict[str, Any] = {}
+    i = 0
+    while i < len(argv):
+        if argv[i] == "--title" and i + 1 < len(argv):
+            params["title"] = argv[i + 1]; i += 2
+        elif argv[i] == "--desired-state" and i + 1 < len(argv):
+            params["desired_state"] = argv[i + 1]; i += 2
+        elif argv[i] == "--why-contributes" and i + 1 < len(argv):
+            params["why_contributes"] = argv[i + 1]; i += 2
+        elif argv[i] == "--cognition-refs" and i + 1 < len(argv):
+            val = argv[i + 1]
+            params["cognition_refs"] = [s.strip() for s in val.split(",") if s.strip()] if val else []
+            i += 2
+        elif argv[i] == "--falsifier-or-retire" and i + 1 < len(argv):
+            params["falsifier_or_retire"] = argv[i + 1]; i += 2
+        elif argv[i] == "--parent-ids" and i + 1 < len(argv):
+            val = argv[i + 1]
+            params["parent_ids"] = [s.strip() for s in val.split(",") if s.strip()] if val else []
+            i += 2
+        elif argv[i] == "--uncertainty" and i + 1 < len(argv):
+            params["uncertainty"] = argv[i + 1]; i += 2
+        elif argv[i] == "--dependencies" and i + 1 < len(argv):
+            val = argv[i + 1]
+            params["dependencies"] = [s.strip() for s in val.split(",") if s.strip()] if val else []
+            i += 2
+        elif argv[i] == "--review-condition" and i + 1 < len(argv):
+            params["review_condition"] = argv[i + 1]; i += 2
+        elif argv[i] == "--activate":
+            params["activate"] = True; i += 1
+        else:
+            i += 1
+    return params
+
+
+def _parse_revise(argv: list[str]) -> dict[str, Any]:
+    """解析 revise 子命令参数。"""
+    params: dict[str, Any] = {}
+    i = 0
+    while i < len(argv):
+        if argv[i] == "--id" and i + 1 < len(argv):
+            params["id"] = argv[i + 1]; i += 2
+        elif argv[i] == "--title" and i + 1 < len(argv):
+            params["title"] = argv[i + 1]; i += 2
+        elif argv[i] == "--desired-state" and i + 1 < len(argv):
+            params["desired_state"] = argv[i + 1]; i += 2
+        elif argv[i] == "--why-contributes" and i + 1 < len(argv):
+            params["why_contributes"] = argv[i + 1]; i += 2
+        elif argv[i] == "--cognition-refs" and i + 1 < len(argv):
+            val = argv[i + 1]
+            params["cognition_refs"] = [s.strip() for s in val.split(",") if s.strip()] if val else []
+            i += 2
+        elif argv[i] == "--falsifier-or-retire" and i + 1 < len(argv):
+            params["falsifier_or_retire"] = argv[i + 1]; i += 2
+        elif argv[i] == "--uncertainty" and i + 1 < len(argv):
+            params["uncertainty"] = argv[i + 1]; i += 2
+        elif argv[i] == "--dependencies" and i + 1 < len(argv):
+            val = argv[i + 1]
+            params["dependencies"] = [s.strip() for s in val.split(",") if s.strip()] if val else []
+            i += 2
+        elif argv[i] == "--review-condition" and i + 1 < len(argv):
+            params["review_condition"] = argv[i + 1]; i += 2
+        elif argv[i] == "--reason" and i + 1 < len(argv):
+            params["reason"] = argv[i + 1]; i += 2
+        else:
+            i += 1
+    return params
+
+
+def _parse_set_status(argv: list[str]) -> dict[str, Any]:
+    """解析 set_status 子命令参数。"""
+    params: dict[str, Any] = {}
+    i = 0
+    while i < len(argv):
+        if argv[i] == "--id" and i + 1 < len(argv):
+            params["id"] = argv[i + 1]; i += 2
+        elif argv[i] == "--status" and i + 1 < len(argv):
+            params["status"] = argv[i + 1]; i += 2
+        elif argv[i] == "--reason" and i + 1 < len(argv):
+            params["reason"] = argv[i + 1]; i += 2
+        else:
+            i += 1
+    return params
+
+
+def _parse_events(argv: list[str]) -> dict[str, Any]:
+    """解析 events 子命令参数。"""
+    params: dict[str, Any] = {}
+    i = 0
+    while i < len(argv):
+        if argv[i] == "--id" and i + 1 < len(argv):
+            params["id"] = argv[i + 1]; i += 2
+        elif argv[i] == "--limit" and i + 1 < len(argv):
+            params["limit"] = int(argv[i + 1]); i += 2
+        else:
+            i += 1
+    return params
+
+
+def _parse_injection(argv: list[str]) -> dict[str, Any]:
+    """解析 injection 子命令参数。"""
+    params: dict[str, Any] = {}
+    i = 0
+    while i < len(argv):
+        if argv[i] == "--budget-tokens" and i + 1 < len(argv):
+            params["budget_tokens"] = int(argv[i + 1]); i += 2
+        elif argv[i] == "--max-goals" and i + 1 < len(argv):
+            params["max_goals"] = int(argv[i + 1]); i += 2
+        else:
+            i += 1
+    return params
+
+
+# ——— 子命令处理 ———
+
+def _cmd_list(params: dict[str, Any]) -> int:
+    """列出目标。"""
+    store = _build_store()
+    status_list = params.get("status")
+    limit = params.get("limit", 50)
+
+    if status_list:
+        # 多状态：逐个查询后合并
+        all_goals: list[dict] = []
+        seen: set[str] = set()
+        for s in status_list:
+            if s in STATUSES:
+                for g in store.goals(status=s, limit=limit):
+                    if g["id"] not in seen:
+                        all_goals.append(g)
+                        seen.add(g["id"])
+        # 按 updated_at 降序
+        all_goals.sort(key=lambda g: g.get("updated_at") or "", reverse=True)
+        all_goals = all_goals[:limit]
+    else:
+        all_goals = store.goals(status=None, limit=limit)
+
+    _ok({"goals": all_goals})
+    return 0
+
+
+def _cmd_get(params: dict[str, Any]) -> int:
+    """取单个目标详情。"""
+    goal_id = params.get("id")
+    if not goal_id:
+        return _fail("缺少必需参数 --id")
+
+    store = _build_store()
+    goal = store.goal(goal_id)
+    if not goal:
+        return _fail(f"目标不存在: {goal_id}")
+
+    children = store.children(goal_id)
+    events = store.events(goal_id)
+    tasks = store.tasks(goal_id=goal_id)
+
+    _ok({"goal": goal, "children": children, "events": events, "tasks": tasks})
+    return 0
+
+
+def _cmd_search(params: dict[str, Any]) -> int:
+    """按关键词搜目标。
+
+    匹配 title / desired_state / why_contributes / falsifier_or_retire 四个字段，
+    大小写不敏感，子串匹配。多个关键词（空格分隔）取交集。
+    """
+    query = params.get("query")
+    if not query:
+        return _fail("缺少必需参数 --query")
+
+    limit = params.get("limit", 10)
+    keywords = [kw.lower() for kw in query.split() if kw]
+
+    store = _build_store()
+    # 取所有非 retired 目标做内存过滤（数据量小，足够）
+    candidates = store.goals(status=None, limit=500)
+    matches: list[dict] = []
+    for g in candidates:
+        # 拼接四个可搜索字段
+        haystack = " ".join([
+            g.get("title") or "",
+            g.get("desired_state") or "",
+            g.get("why_contributes") or "",
+            g.get("falsifier_or_retire") or "",
+        ]).lower()
+        if all(kw in haystack for kw in keywords):
+            matches.append(g)
+        if len(matches) >= limit:
+            break
+
+    _ok({"goals": matches})
+    return 0
+
+
+def _cmd_propose(params: dict[str, Any]) -> int:
+    """提出新目标。"""
+    required = ["title", "desired_state", "why_contributes", "falsifier_or_retire"]
+    missing = [k for k in required if not params.get(k)]
+    if missing:
+        return _fail(f"缺少必需参数: {missing}")
+
+    store = _build_store()
+    try:
+        goal_id = store.propose(
+            title=params["title"],
+            desired_state=params["desired_state"],
+            why_contributes=params["why_contributes"],
+            cognition_refs=params.get("cognition_refs", []),
+            falsifier_or_retire=params["falsifier_or_retire"],
+            parent_ids=params.get("parent_ids", []),
+            uncertainty=params.get("uncertainty", ""),
+            dependencies=params.get("dependencies", []),
+            review_condition=params.get("review_condition", ""),
+            activate=params.get("activate", False),
+        )
+        _ok({"goal_id": goal_id})
+        return 0
+    except GoalError as e:
+        return _fail(str(e))
+
+
+def _cmd_revise(params: dict[str, Any]) -> int:
+    """修订目标。"""
+    goal_id = params.get("id")
+    if not goal_id:
+        return _fail("缺少必需参数 --id")
+
+    store = _build_store()
+    # 检查目标是否存在
+    if not store.goal(goal_id):
+        return _fail(f"目标不存在: {goal_id}")
+
+    # 构建要修订的字段（只传非 None 的）
+    kwargs: dict[str, Any] = {}
+    for key in ("title", "desired_state", "why_contributes", "falsifier_or_retire",
+                "uncertainty", "reason"):
+        val = params.get(key)
+        if val is not None:
+            kwargs[key] = val
+    for list_key in ("cognition_refs", "dependencies"):
+        val = params.get(list_key)
+        if val is not None:
+            kwargs[list_key] = val
+    for str_key in ("review_condition",):
+        val = params.get(str_key)
+        if val is not None:
+            kwargs[str_key] = val
+
+    try:
+        result = store.revise(goal_id, **kwargs)
+        _ok({"goal": result})
+        return 0
+    except GoalError as e:
+        return _fail(str(e))
+
+
+def _cmd_set_status(params: dict[str, Any]) -> int:
+    """改目标状态。"""
+    goal_id = params.get("id")
+    status = params.get("status")
+    if not goal_id:
+        return _fail("缺少必需参数 --id")
+    if not status:
+        return _fail("缺少必需参数 --status")
+    if status not in STATUSES:
+        return _fail(f"未知状态 {status}（允许：{STATUSES}）")
+
+    store = _build_store()
+    if not store.goal(goal_id):
+        return _fail(f"目标不存在: {goal_id}")
+
+    try:
+        store.set_status(goal_id, status, reason=params.get("reason", ""))
+        goal = store.goal(goal_id)
+        _ok({"goal": goal})
+        return 0
+    except GoalError as e:
+        return _fail(str(e))
+
+
+def _cmd_events(params: dict[str, Any]) -> int:
+    """目标演化事件流。"""
+    goal_id = params.get("id")
+    limit = params.get("limit", 50)
+    store = _build_store()
+    events = store.events(goal_id=goal_id, limit=limit)
+    _ok({"events": events})
+    return 0
+
+
+def _cmd_injection(params: dict[str, Any]) -> int:
+    """取上下文注入块（分层激活用）。"""
+    budget_tokens = params.get("budget_tokens", 1500)
+    max_goals = params.get("max_goals", 6)
+    store = _build_store()
+    result = store.injection(budget_tokens=budget_tokens, max_goals=max_goals)
+    _ok(result)
+    return 0
+
+
+# ——— 主入口 ———
+
+_SUBCOMMANDS: dict[str, tuple] = {
+    "list":      (_parse_list,      _cmd_list),
+    "get":       (_parse_get,       _cmd_get),
+    "search":    (_parse_search,    _cmd_search),
+    "propose":   (_parse_propose,   _cmd_propose),
+    "revise":    (_parse_revise,    _cmd_revise),
+    "set_status":(_parse_set_status,_cmd_set_status),
+    "events":    (_parse_events,    _cmd_events),
+    "injection": (_parse_injection, _cmd_injection),
+}
+
+
+def main(argv: list[str] | None = None) -> int:
+    """CLI 主入口。
+
+    Args:
+        argv: 命令行参数列表（不含脚本名）。None 时用 sys.argv[1:]。
+
+    Returns:
+        退出码：0 成功，2 失败。
+    """
+    if argv is None:
+        argv = sys.argv[1:]
+
+    if not argv:
+        return _fail("缺少子命令。可用：list / get / search / propose / revise / "
+                     "set_status / events / injection")
+
+    sub = argv[0]
+    if sub not in _SUBCOMMANDS:
+        return _fail(f"未知子命令: {sub}。可用：list / get / search / propose / revise / "
+                     f"set_status / events / injection")
+
+    parse_fn, cmd_fn = _SUBCOMMANDS[sub]
+    try:
+        params = parse_fn(argv[1:])
+        return cmd_fn(params)
+    except (ValueError, TypeError) as e:
+        return _fail(f"参数解析错误: {e}")
+    except GoalError as e:
+        return _fail(str(e))
+    except Exception:
+        return _fail("内部错误", exc_info=True)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -311,17 +311,9 @@ def main(argv: list[str] | None = None) -> int:
         if review.checked:
             print("blocked 复评:", json.dumps(review.as_dict(), ensure_ascii=False)[:600])
 
-    active = goals.goals(status="active")
-    if not active:
-        msg = "今天没有值得推进的目标：" + (plan.get("why") or "（无理由）")
-        print(msg)
-        if args.send and chat_id:
-            mailbox.enqueue(kind="report", body=msg, dedup_key=f"idle-{today}",
-                            why_now="主动性循环：本轮无目标可推进", urgency="normal")
-            print("投递:", send_pending(mailbox, chat_id=chat_id,
-                                        api=_sender()).as_dict())
-        return 0
-
+    # 2026-12-08 修：active 为空时不再直接退出。
+    # 让 goal_choice 把空候选事实送给模型——模型可以 explore 提新方向，
+    # 也可以 stop（"确实没有值得做的事"）。只有模型选了 stop 才走"无事可做"分支。
     # 2026-12-07 修 B02 + 架构修正：原来固定 `goal = active[0]`（按创建顺序取），
     # 后来改成"程序按分数选"——**两个版本都把判断权收走了**。
     #
@@ -359,7 +351,9 @@ def main(argv: list[str] | None = None) -> int:
             goal = goals.goal(gid)
         except Exception as exc:                      # noqa: BLE001
             print("新方向未通过目标闸门:", exc)
-    goal = goals.goal(decision.goal_id) if decision.goal_id else None
+            goal = None
+    else:
+        goal = goals.goal(decision.goal_id) if decision.goal_id else None
     if goal is None:
         msg = "今天没有值得推进的目标：" + (plan.get("why") or "（候选为空）")
         print(msg)

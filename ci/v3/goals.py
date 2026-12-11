@@ -49,7 +49,7 @@ CREATE INDEX IF NOT EXISTS idx_tasks_status ON tasks(status);
 
 STATUSES = ("proposed", "active", "blocked", "suspended", "achieved", "retired")
 ACTIONS = ("propose", "activate", "suspend", "block", "resume", "achieve", "retire",
-           "decompose", "merge", "review")
+           "decompose", "merge", "review", "revise", "reparent")
 
 
 def _now() -> str:
@@ -71,6 +71,7 @@ class GoalStore:
         self._conn = sqlite3.connect(self.db_path, timeout=15)
         self._conn.row_factory = sqlite3.Row
         self._conn.executescript(SCHEMA)
+        self._conn.execute("PRAGMA journal_mode=WAL")
         self._conn.commit()
         if not root_goal.get("id"):
             raise GoalError("根目标必须有 id")
@@ -111,42 +112,7 @@ class GoalStore:
         refs = [r for r in cognition_refs if r]
         if missing:
             raise GoalError(f"无效目标：缺少 {missing}；目标必须能说明「为什么值得做」和「何时该退」")
-        if self.ref_validator is not None:
-            bad = [r for r in refs if not self.ref_validator(r)]
-            if bad:
-                raise GoalError(f"无效目标：引用了不存在的认知 {bad}——引用必须来自 A 的真实节点")
-        # 2026-12-07 修 B05（按审阅意见改）：**引用状态与引用用途要分开看**。
-        #
-        # 旧实现：只有 active 的认知能支撑目标（allowed_ref_statuses = ("active",)）。
-        # 问题：它把两件事混为一谈了——
-        #   ✓ 因为存在尚未验证的假设，所以建立研究目标去验证它   ← 应该允许
-        #   ✗ 因为存在一个候选假设，所以把它当作已经成立的认识采取行动  ← 应该拒绝
-        #
-        # 很多有价值的研究恰恰是为了验证一个尚未成立的假设。所以现在按**用途**区分：
-        #   purpose="investigate"（研究/验证一个假设）→ 允许引用 candidate
-        #   purpose="act"（据以决策/交易）          → 只允许 active
-        #
-        # 目标默认是 investigate（建目标本身就是在研究），要 act 必须显式声明。
-        allowed = self.allowed_ref_statuses
-        if purpose == "act":
-            allowed = ("active",)
-        else:
-            allowed = tuple(dict.fromkeys(("active", "candidate"))) + tuple(
-                s for s in allowed if s not in ("active", "candidate"))
-        if self.ref_status is not None:
-            wrong = []
-            for r in refs:
-                status = self.ref_status(r)
-                if status is not None and status not in allowed:
-                    wrong.append(f"{r}({status})")
-            if wrong:
-                raise GoalError(
-                    f"无效目标：引用了未确立的认知 {wrong}——"
-                    f"purpose={purpose} 时只允许 {'/'.join(allowed)}"
-                    f"（candidate 是候选、superseded/retired 是历史版本）")
-        if not refs:
-            raise GoalError("无效目标：cognition_refs 为空——目标必须引用 A 的认知，"
-                            "否则就是模型凭空想出来的任务清单")
+        self._validate_cognition_refs(refs, purpose=purpose)
         parents = [p for p in parent_ids if p]
         for p in parents:
             if not self.goal(p):
@@ -203,6 +169,128 @@ class GoalStore:
                 continue
             self.set_status(sid, "retired", reason=f"合并到 {into}：{reason}")
             self._log(sid, "merge", f"merged into {into}: {reason}")
+
+    # ---------------- 修订 ----------------
+    def _validate_cognition_refs(self, refs: list[str], *, purpose: str = "investigate") -> None:
+        """校验认知引用：存在性 + 状态门槛。与 propose / revise 共用同一口径。
+
+        不另写一套口径——所有路径（提出、修订）都走这里。
+        """
+        if not refs:
+            raise GoalError("无效目标：cognition_refs 为空——目标必须引用 A 的认知，"
+                            "否则就是模型凭空想出来的任务清单")
+        if self.ref_validator is not None:
+            bad = [r for r in refs if not self.ref_validator(r)]
+            if bad:
+                raise GoalError(f"无效目标：引用了不存在的认知 {bad}——引用必须来自 A 的真实节点")
+        # 2026-12-07 修 B05（按审阅意见改）：**引用状态与引用用途要分开看**。
+        #
+        # 旧实现：只有 active 的认知能支撑目标（allowed_ref_statuses = ("active",)）。
+        # 问题：它把两件事混为一谈了——
+        #   ✓ 因为存在尚未验证的假设，所以建立研究目标去验证它   ← 应该允许
+        #   ✗ 因为存在一个候选假设，所以把它当作已经成立的认识采取行动  ← 应该拒绝
+        #
+        # 很多有价值的研究恰恰是为了验证一个尚未成立的假设。所以现在按**用途**区分：
+        #   purpose="investigate"（研究/验证一个假设）→ 允许引用 candidate
+        #   purpose="act"（据以决策/交易）          → 只允许 active
+        allowed = self.allowed_ref_statuses
+        if purpose == "act":
+            allowed = ("active",)
+        else:
+            allowed = tuple(dict.fromkeys(("active", "candidate"))) + tuple(
+                s for s in allowed if s not in ("active", "candidate"))
+        if self.ref_status is not None:
+            wrong = []
+            for r in refs:
+                status = self.ref_status(r)
+                if status is not None and status not in allowed:
+                    wrong.append(f"{r}({status})")
+            if wrong:
+                raise GoalError(
+                    f"无效目标：引用了未确立的认知 {wrong}——"
+                    f"purpose={purpose} 时只允许 {'/'.join(allowed)}"
+                    f"（candidate 是候选、superseded/retired 是历史版本）")
+
+    def revise(self, goal_id, *, title=None, desired_state=None, why_contributes=None,
+               falsifier_or_retire=None, cognition_refs=None, uncertainty=None,
+               dependencies=None, review_condition=None, expected_cost=None,
+               reason="", evidence_refs=()) -> dict:
+        """修订一个已有目标的可变字段。至少提供一个要改的字段。
+
+        cognition_refs 给了就**替换**（不是追加），且会经过与 propose 相同的
+        引用校验（purpose="investigate" 口径，允许 active + candidate）。
+        已退役目标不能修订（与 set_status 一致：退役不复活）。
+        """
+        # 1. 收集要改的字段——纯文本字段直接入 updates，JSON 字段先序列化
+        updates: dict[str, Any] = {}
+        for key, val in (("title", title), ("desired_state", desired_state),
+                         ("why_contributes", why_contributes),
+                         ("falsifier_or_retire", falsifier_or_retire),
+                         ("uncertainty", uncertainty),
+                         ("review_condition", review_condition),
+                         ("expected_cost", expected_cost)):
+            if val is not None:
+                updates[key] = val
+        if dependencies is not None:
+            updates["dependencies"] = json.dumps(list(dependencies), ensure_ascii=False)
+        # cognition_refs 特殊处理：要校验
+        new_cognition_refs: list[str] | None = None
+        if cognition_refs is not None:
+            new_cognition_refs = [r for r in cognition_refs if r]
+            self._validate_cognition_refs(new_cognition_refs, purpose="investigate")
+            updates["cognition_refs"] = json.dumps(new_cognition_refs, ensure_ascii=False)
+
+        if not updates:
+            raise GoalError("没有任何要修订的字段")
+
+        # 2. 查现有记录，做前置检查
+        row = self.goal(goal_id)
+        if not row:
+            raise GoalError(f"未知目标: {goal_id}")
+        if row["status"] == "retired":
+            raise GoalError("已退役目标不能复活；请新建目标并注明替代关系")
+
+        # 3. 写库：revision +1，刷新 updated_at
+        updates["revision"] = row["revision"] + 1
+        updates["updated_at"] = _now()
+        set_clause = ", ".join(f"{k}=?" for k in updates)
+        values = list(updates.values()) + [goal_id]
+        with self._conn:
+            self._conn.execute(f"UPDATE goals SET {set_clause} WHERE id=?", values)
+
+        # 4. 记事件
+        self._log(goal_id, "revise", reason,
+                  cognition_refs=new_cognition_refs if cognition_refs is not None
+                  else row.get("cognition_refs", []),
+                  evidence_refs=evidence_refs)
+
+        return self.goal(goal_id)  # type: ignore[return-value]
+
+    def reparent(self, goal_id, *, parent_ids, reason="") -> dict:
+        """改变一个目标的父目标集合。先验存在、反身，再在事务内写候选值→验环→提交或回滚。"""
+        row = self.goal(goal_id)
+        if not row:
+            raise GoalError(f"未知目标: {goal_id}")
+
+        parents = [p for p in parent_ids if p]
+        # 不能把自己当自己的父
+        if goal_id in parents:
+            raise GoalError("目标不能以自己为父目标")
+        # 每个父必须存在
+        for p in parents:
+            if not self.goal(p):
+                raise GoalError(f"父目标不存在: {p}")
+
+        # 先在内存里算好候选值，在事务内写库→验证无环→提交（有环则自动回滚）。
+        # _check_acyclic 只抛不恢复，所以必须在事务里先写再验——顺序不能反。
+        candidate_json = json.dumps(parents, ensure_ascii=False)
+        with self._conn:
+            self._conn.execute("UPDATE goals SET parent_ids=?, updated_at=? WHERE id=?",
+                               (candidate_json, _now(), goal_id))
+            self._check_acyclic(goal_id)
+
+        self._log(goal_id, "reparent", reason)
+        return self.goal(goal_id)  # type: ignore[return-value]
 
     # ---------------- 查询 ----------------
     def goal(self, goal_id: str) -> dict | None:
