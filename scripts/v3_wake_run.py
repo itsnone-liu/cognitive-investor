@@ -220,6 +220,7 @@ def main(argv: list[str] | None = None) -> int:
     # ⚠️ 上一轮如果被 kill/超时，结算跑不到 ⇒ 预留永远停在 held
     #    ⇒ 额度被假占用（实测：小白马账本里挂着 109,506 token 的 held）。
     #    判据是**进程存活**不是时间（请求可能已发出并产生消耗）。
+    day = args.day or _budget_day(args.day_offset_hours)
     reaped: list[dict[str, Any]] = []
     if not args.no_reap:
         try:
@@ -241,7 +242,6 @@ def main(argv: list[str] | None = None) -> int:
         root_goal=_load_root_goal(args.root_goal_file),
         pool=args.pool,
     )
-    day = args.day or _budget_day(args.day_offset_hours)
     decision = gate.check(day=day)
     if not decision.ok:
         print(json.dumps({"woke": False, "reason": decision.reason,
@@ -262,6 +262,24 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     # ── 2. 起一次 alpha 回合 ────────────────────────────────
+    # ⚠️⚠️ 先**接管**预约锁：把持有者从"刚做完 check、马上要退出的进程"
+    #    换成"真正在跑回合的这个进程"。
+    #
+    #    不接管的后果（2026-12-12 实测踩到）：
+    #    check 进程退出后，锁的持有者是一个**已死的进程** ⇒
+    #    下一个调度器会把它当"已有自主回合在运行"而拒绝 ⇒
+    #    **一次被 kill 的唤醒会永久锁死后续所有唤醒**。
+    #
+    #    接管之后，回收判据回到"持有者进程是否还活着"：
+    #    被 kill 的回合 ⇒ 锁被回收 ⇒ 下次能唤醒。
+    try:
+        gate.lock.take_over()
+    except Exception as exc:                   # noqa: BLE001
+        # 接管失败（如锁已被别人接管）⇒ 不该继续跑（可能有别的回合在跑）。
+        print(json.dumps({"woke": False, "reason": f"锁接管失败：{exc}"},
+                         ensure_ascii=False, indent=2))
+        return 3
+
     dsh_bin = args.dsh_bin or "dsh"
     cmd = [dsh_bin, "--profile", args.profile, WAKE_PROMPT]
     env = {**os.environ}
@@ -286,6 +304,7 @@ def main(argv: list[str] | None = None) -> int:
                             timeout=args.timeout, log_path=log_path)
     finally:
         # ⚠️ 无论回合成功失败都要放锁——否则下一次唤醒会被自己的残留锁挡住。
+        #    用 token 放（take_over 保留了 token）。
         gate.release(token)
 
     print(json.dumps({"woke": True, "round": result}, ensure_ascii=False, indent=2))

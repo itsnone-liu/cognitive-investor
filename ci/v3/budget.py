@@ -57,6 +57,7 @@ CREATE TABLE IF NOT EXISTS deviations(
   reserved INTEGER NOT NULL, charged INTEGER NOT NULL,
   deviation INTEGER NOT NULL, ratio REAL,
   est_input INTEGER, max_output INTEGER, breakdown TEXT,
+  cache_tokens INTEGER DEFAULT 0,
   created_at TEXT NOT NULL);
 """
 
@@ -122,6 +123,33 @@ class BudgetGateway:
         self._conn.row_factory = sqlite3.Row
         self._conn.executescript(SCHEMA)
         self._conn.commit()
+        self._migrate_columns()
+
+    def _migrate_columns(self) -> None:
+        """给已有的表补上后加的列。
+
+        ## 为什么需要
+
+        `CREATE TABLE IF NOT EXISTS` **不会**给已存在的表加新列。
+        2026-12-12 加的 `deviations.cache_tokens` 在既有库
+        （小白马那份 budget.db）上不会自动出现
+        ⇒ 之后 INSERT 会报 "table deviations has no column named cache_tokens"。
+
+        ⇒ 幂等补列（ADD COLUMN 在已存在时报错，忽略即可）。
+        """
+        try:
+            existing = {r["name"] for r in self._conn.execute(
+                "PRAGMA table_info(deviations)")}
+        except sqlite3.Error:
+            return
+        if "cache_tokens" in existing:
+            return
+        try:
+            self._conn.execute(
+                "ALTER TABLE deviations ADD COLUMN cache_tokens INTEGER DEFAULT 0")
+            self._conn.commit()
+        except sqlite3.Error:
+            pass          # 已被别的进程加过——忽略
 
     # ---------------- 额度池 ----------------
     def set_limit(self, day: str, limit_tokens: int, pool: str = DEFAULT_POOL) -> None:
@@ -221,7 +249,22 @@ class BudgetGateway:
         状态标 `unknown`。见 `settle_partial`。
         """
         unknown = input_tokens is None or output_tokens is None
-        actual = int(res.reserved if unknown else int(input_tokens) + int(output_tokens))
+        # ⚠️⚠️ 2026-12-12 修正：**billed input 是三个互斥字段之和**。
+        #
+        # DSH 的 TokenUsage 文档原话（dsh-llm/lib/types/types.d.ts:155-157）：
+        #   "Counts are DISJOINT: `inputTokens` is uncached input only;
+        #    cached input is reported separately as `cacheReadTokens`/
+        #    `cacheWriteTokens` (billed input = sum of the three)."
+        #
+        # ⇒ 只算 `input + output` 会把**缓存命中的输入整段丢掉**。
+        #   实测（小白马 alpha）：真实 usage 是
+        #     {inputTokens:58, outputTokens:3, totalTokens:10557, cacheReadTokens:10496}
+        #   旧口径只记 61 ⇒ 偏差比 0.017（少记 ~170 倍）。
+        #
+        #   缓存命中是最省钱的那些 token，但它仍然是 provider 侧的计量
+        #   （占上下文窗口、占 provider 配额）⇒ 必须记。
+        actual = int(res.reserved if unknown else
+                     int(input_tokens) + int(output_tokens) + int(cache_tokens))
         actual = max(0, actual)
         status = "unknown" if unknown else "settled"
         with self._lock, self._conn:
@@ -244,12 +287,13 @@ class BudgetGateway:
                 (uuid.uuid4().hex, res.id, res.day, res.pool, provider, model, request_id,
                  input_tokens, output_tokens, reasoning_tokens, cache_tokens, cost_basis,
                  note or ("usage 缺失，按预留额计入" if unknown else ""), _now()))
-            self._record_deviation(res, actual, provider, model)
+            self._record_deviation(res, actual, provider, model, cache_tokens)
         return {"reservation_id": res.id, "status": status, "charged": actual,
                 "released": res.reserved - actual if not unknown else 0}
 
     def _record_deviation(self, res: Reservation, actual: int,
-                          provider: str = "", model: str = "") -> None:
+                          provider: str = "", model: str = "",
+                          cache_tokens: int = 0) -> None:
         """记一条"预留 vs 实际"的偏差样本。
 
         ## 为什么要有这张表（2026-12-12）
@@ -272,13 +316,15 @@ class BudgetGateway:
         breakdown = meta.get("breakdown")
         self._conn.execute(
             "INSERT INTO deviations(id,reservation_id,day,pool,provider,model,purpose,"
-            "reserved,charged,deviation,ratio,est_input,max_output,breakdown,created_at)"
-            " VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            "reserved,charged,deviation,ratio,est_input,max_output,breakdown,"
+            "cache_tokens,created_at)"
+            " VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
             (uuid.uuid4().hex, res.id, res.day, res.pool, provider, model,
              meta.get("purpose"), res.reserved, actual, actual - res.reserved,
              (actual / res.reserved) if res.reserved else None,
              meta.get("est_input"), meta.get("max_output"),
              json.dumps(breakdown, ensure_ascii=False) if breakdown else None,
+             int(cache_tokens or 0),
              _now()))
 
     def calibration(self, day: str, pool: str = DEFAULT_POOL) -> dict:

@@ -155,6 +155,8 @@ def _cmd_settle(params: dict[str, Any]) -> int:
     request_id = _arg(argv, "--request-id", "") or ""
     note = _arg(argv, "--note", "") or ""
     reasoning = _int_arg(argv, "--reasoning-tokens", 0) or 0
+    # ⚠️ 缓存命中的输入也要计入 billed（三个字段互斥，见 budget.py 的说明）
+    cache = _int_arg(argv, "--cache-tokens", 0) or 0
 
     gw = _gateway(write=True)
     # ⚠️ day/pool/reserved 必须**从账本里读**，不能由调用方拼
@@ -164,14 +166,14 @@ def _cmd_settle(params: dict[str, Any]) -> int:
         # ⚠️ 失败/无 usage 的请求：**按预留额（保守上界）计入**，不记 0。
         out = gw.settle(res, input_tokens=None, output_tokens=None,
                         provider=provider, model=model, request_id=request_id,
-                        reasoning_tokens=reasoning,
+                        reasoning_tokens=reasoning, cache_tokens=cache,
                         cost_basis="error", note=note or "usage 缺失，按预留额计入")
     else:
         it = _int_arg(argv, "--input-tokens")
         ot = _int_arg(argv, "--output-tokens")
         out = gw.settle(res, input_tokens=it, output_tokens=ot,
                         provider=provider, model=model, request_id=request_id,
-                        reasoning_tokens=reasoning,
+                        reasoning_tokens=reasoning, cache_tokens=cache,
                         cost_basis="reported", note=note)
     _ok(out)
     return 0

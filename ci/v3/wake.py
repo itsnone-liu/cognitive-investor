@@ -138,21 +138,48 @@ class _RunLock:
 
     ⇒ 目录里放 `owner.json`，便于判断是不是**陈旧锁**。
 
-    ## 两种持有模式（2026-12-12 踩到）
+    ## 两种持有模式（2026-12-12 踩到两次）
 
     锁有两个用途，**回收规则不同**：
 
     | 模式 | 谁持有 | 回收规则 |
     |---|---|---|
     | `run` | 跑整个自主回合的进程 | pid 不在了 ⇒ 陈旧，回收 |
-    | `reserve` | "检查通过、这一轮归我"的**预约** | 只能按**时长**回收 |
+    | `reserve` | "检查通过、这一轮归我"的**预约** | 见下 |
 
-    为什么 `reserve` 不能按 pid 回收：预约是 `check` 进程拿到的，
-    而 `check` 进程**本来就该立刻退出**（它只是问一句"能不能跑"）。
+    ### `reserve` 为什么不能简单地"按 pid 回收"
+
+    预约是 `check` 进程拿到的，而 `check` 进程**本来就该立刻退出**
+    （它只是问一句"能不能跑"）。
     ⇒ 按 pid 回收会把"刚预约好的锁"当成陈旧锁清掉 ⇒ 两个调度器能同时开跑。
 
-    ⇒ `reserve` 模式用 **token** 认领：`check` 拿到 token，
-    回合结束后凭 token 放锁；时长超限（`stale_after_s`）才回收。
+    ### 但纯按时长回收也不行（2026-12-12 实测踩到）
+
+    实测：一次被 timeout 杀掉的唤醒，预约锁**永久留在盘上**
+    （持有者 pid 已死，但锁还在）⇒ **之后的每一次唤醒都被拒绝**
+    ⇒ "已有自主回合在运行，不重复启动" —— 而实际上没有任何回合在跑。
+    ⇒ 自主性被一个死进程锁死了。
+
+    ### 现在的做法：预约 + 接管
+
+    `reserve` 模式下：
+    1. `check` 拿预约锁（记 check 进程的 pid）；
+    2. **回合进程启动后，用自己的 pid 接管这把锁**（`take_over()`）——
+       此时锁的持有者就是真正在跑回合的进程；
+    3. 回收判据回到"持有者进程是否还活着"：
+       - 同机 + pid 已死 ⇒ **回收**（这正是被 kill 的那一种）；
+       - 同机 + pid 还活着 ⇒ 不动；
+       - 别的机器 ⇒ 不动；
+       - 时长超限 ⇒ 兜底回收。
+
+    ⇒ 既不会把"刚预约好的锁"误判成陈旧（因为回合进程会接管），
+    也不会被死进程永久锁死。
+
+    ### 为什么 `check` 之后必须接管
+
+    `check` 的 pid 退出后，若不接管，锁的持有者就是**已死的 check 进程**
+    ⇒ 下一个调度器会把它当陈旧锁回收 ⇒ **两个调度器可能同时开跑**。
+    接管把"持有者"换成真正在跑的回合进程，问题就不存在了。
     """
 
     def __init__(self, path: Path) -> None:
@@ -174,6 +201,8 @@ class _RunLock:
         """pid 是否还活着（只在本机能判断）。"""
         if not pid:
             return True          # 判不出来 ⇒ 保守当作活着
+        if os.name == "nt":     # pragma: no cover - Windows 分支
+            return _pid_alive_win(pid)
         try:
             os.kill(pid, 0)
         except ProcessLookupError:
@@ -184,6 +213,25 @@ class _RunLock:
             return True
         return True
 
+    def take_over(self, *, now: float | None = None) -> dict[str, Any]:
+        """把预约锁的持有者换成**当前进程**（回合真正开始时调用）。
+
+        ⚠️ 只在**持有者是 check 进程**时接管——若锁已被别的回合接管
+        （mode 已是 run），说明真的有人在跑 ⇒ 不碰。
+        """
+        now = now if now is not None else time.time()
+        owner = self.owner()
+        if owner is None:
+            raise WakeBusy("锁已不存在（可能被别人释放），无法接管")
+        if owner.get("mode") == "run":
+            raise WakeBusy(f"锁已被运行中的回合接管：{owner}")
+        (self.path / "owner.json").write_text(
+            json.dumps({"pid": os.getpid(), "started_at": now, "host": _hostname(),
+                        "token": owner.get("token"), "mode": "run"}, ensure_ascii=False),
+            encoding="utf-8")
+        self._acquired = True
+        return self.owner() or {}
+
     def acquire(self, *, now: float | None = None, stale_after_s: int = 6 * 3600,
                 mode: str = "run") -> dict[str, Any]:
         """拿到锁。已被占用 ⇒ 抛 WakeBusy。
@@ -191,7 +239,9 @@ class _RunLock:
         `stale_after_s` 是兜底：超过这个时长即便持有者"看起来活着"
         也当陈旧处理（防止 pid 复用/容器重启导致永久锁死）。
 
-        `mode="reserve"` 时不做 pid 回收（见类文档的说明）。
+        `mode="reserve"` 时**不**按 pid 回收 check 进程（它马上要退出），
+        但**会**回收"持有者已死的 run 模式锁"（被 kill 的回合）——
+        见类文档。
         """
         now = now if now is not None else time.time()
         token = uuid.uuid4().hex
@@ -206,9 +256,23 @@ class _RunLock:
             owner = self.owner() or {}
             age = now - float(owner.get("started_at") or now)
             same_host = owner.get("host") == _hostname()
+            owner_mode = owner.get("mode")
             reclaim = False
-            if mode != "reserve" and same_host and not self._alive(owner.get("pid")):
-                # 持有者已死 ⇒ 陈旧锁，清理后重试一次。
+            # ⚠️ 判据分两种（见类文档）：
+            #  · `run` 模式（持有者 = 真正在跑的回合进程）⇒ pid 死了就回收。
+            #    这解决了"被 kill 的回合永久锁死后续唤醒"的问题。
+            #  · `reserve` 模式（持有者 = 刚做完 check、马上要退出的进程）
+            #    ⇒ **不**按 pid 回收（它马上就没了，回收会把活着的预约误杀）。
+            if owner_mode == "run" and same_host and not self._alive(owner.get("pid")):
+                # ⚠️⚠️ 判据要看**持有者的模式**，不是请求者的。
+                #
+                # 之前的写法是 `mode != "reserve"`（请求者的模式）⇒
+                # check 永远用 reserve ⇒ **死掉的 run 锁永远收不掉**
+                # ⇒ 一次被 kill 的回合会永久挡住后续唤醒
+                # （实测：pid 38236 已 DEAD，锁还在，后续唤醒全被拒）。
+                #
+                # ⇒ 只有"持有者是 check 的短暂预约"（owner_mode == "reserve"）
+                #    才不按 pid 回收——那个 check 进程本来就马上要退出。
                 reclaim = True
             elif age > stale_after_s:
                 reclaim = True
@@ -275,6 +339,25 @@ def _hostname() -> str:
         return socket.gethostname()
     except Exception:                       # noqa: BLE001
         return "unknown"
+
+
+def _pid_alive_win(pid: int) -> bool:
+    """Windows 上判断 pid 是否还活着。
+
+    ⚠️ Windows 没有 POSIX 的 `kill(pid, 0)` ⇒ 用 ctypes 查进程句柄。
+    判不出来时返回 True（保守）。
+    """
+    try:
+        import ctypes
+        kernel32 = ctypes.windll.kernel32          # type: ignore[attr-defined]
+        PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+        handle = kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, pid)
+        if not handle:
+            return False
+        kernel32.CloseHandle(handle)
+        return True
+    except Exception:                           # noqa: BLE001
+        return True
 
 
 class WakeGate:

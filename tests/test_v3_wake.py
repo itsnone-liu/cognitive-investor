@@ -385,3 +385,31 @@ def test_wake_run_reads_root_goal_without_explicit_file(tmp_path: Path,
     out = json.loads(p.stdout.strip().splitlines()[0])
     assert out["woke"] is True, f"应能唤醒：{p.stdout}{p.stderr}"
     assert out["root_goal_id"] == "improve_long_term_net_return"
+
+
+def test_wake_run_reap_does_not_crash_on_missing_day(tmp_path: Path) -> None:
+    """回归（2026-12-12 小白马实测）：reap 步骤不能因为 `day` 未定义而崩。
+
+    实测报错：`cannot access local variable 'day' where it is not associated
+    with a value` —— reap 用了 day，但它在后面才被赋值。
+    ⇒ reap 失败会打一行 reap_error，但**不能**让整个唤醒失败。
+    """
+    cfg_dir = tmp_path / "config"
+    cfg_dir.mkdir()
+    (cfg_dir / "v3.yaml").write_text(
+        "root_goal:\n  id: improve_long_term_net_return\n", encoding="utf-8")
+    budget = tmp_path / "budget.db"
+    BudgetGateway(budget).set_limit(DAY, 1_000_000)
+
+    p = subprocess.run(
+        [sys.executable, "scripts/v3_wake_run.py", "--dry-run",
+         "--goals-db", str(tmp_path / "goals.db"),
+         "--budget-db", str(budget),
+         "--lock-path", str(tmp_path / "run.lock"),
+         "--day", DAY],
+        cwd=REPO, capture_output=True, text=True, timeout=90,
+        env={**os.environ, "DSH_V3_ROOT": str(tmp_path)},
+    )
+    assert "reap_error" not in p.stderr, f"reap 不该报错：{p.stderr}"
+    out = json.loads(p.stdout.strip().splitlines()[0])
+    assert out["woke"] is True
