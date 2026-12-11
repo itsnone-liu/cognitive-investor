@@ -81,9 +81,15 @@ class OrderRequest:
 
 
 class Broker:
-    def __init__(self, db_path: str | Path, cfg: BrokerConfig):
+    def __init__(self, db_path: str | Path, cfg: BrokerConfig, *,
+                 policy=None):
         self.db_path = Path(db_path)
         self.cfg = cfg
+        # ⚠️ 时间窗以**交易规则政策**为准（R0.5-b，用户 2026-12-12 的决定）。
+        #    没给 policy 就用类里的兜底常量（那是"政策文件不可用时"的应急，
+        #    正常路径一定会传进来——`ci.config.load` 会加载政策并传下去）。
+        if policy is not None:
+            self.apply_policy(policy)
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
         self._conn = sqlite3.connect(self.db_path, timeout=15)
         self._conn.row_factory = sqlite3.Row
@@ -156,7 +162,15 @@ class Broker:
         return reserved, same, other
 
     # ---------------- ordering ----------------
-    OPEN_CUTOFF = "09:25"   # 集合竞价前。过此时间不得再对当日下单。
+    # ⚠️ 下面这六个值**不是权威**——权威是 `config/trading-policy.yaml`
+    #    （用户 2026-12-12 的决定：v3.yaml 引用的受保护交易规则配置 = 唯一权威）。
+    #    它们在这里只是"政策文件没给这一项时的兜底"，
+    #    而且**启动时会与政策文件核对**：对不上 ⇒ 硬失败（TradingPolicyError），
+    #    不静默用代码里的值。
+    #    ⇒ 换句话说：政策文件改一个数，这里就**必须**跟着改（或改成读政策的）。
+    #
+    # 集合竞价前。过此时间不得再对当日下单。
+    OPEN_CUTOFF = "09:25"
     # 2026-11-30: 午盘通道——11:25~12:55 提交的当日 pm_open 单，按 13:00 开盘价成交
     PM_OPEN_START = "11:25"
     PM_OPEN_CUTOFF = "12:55"
@@ -165,6 +179,19 @@ class Broker:
     # 因此不存在"看收盘价做收盘价"的穿越；当日买入当日不可卖（T+1）。
     CLOSE_START = "14:45"
     CLOSE_CUTOFF = "14:56"
+
+    @classmethod
+    def apply_policy(cls, policy) -> None:
+        """用交易规则政策**覆盖**类里的时间窗。
+
+        ⚠️ 这不是"可选的补丁"：政策文件是唯一权威，
+        代码里的常量只是兜底 ⇒ 启动时一定调用这个方法。
+        """
+        cls.OPEN_CUTOFF = policy.open_window.cutoff
+        cls.PM_OPEN_START = policy.pm_open_window.start
+        cls.PM_OPEN_CUTOFF = policy.pm_open_window.cutoff
+        cls.CLOSE_START = policy.close_window.start
+        cls.CLOSE_CUTOFF = policy.close_window.cutoff
 
     def submit(self, account_id: str, order: OrderRequest, *, today: str,
                submitted_at: str | None = None, ref_price: float | None = None) -> dict:

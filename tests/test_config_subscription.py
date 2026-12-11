@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 import copy
+import shutil
 from pathlib import Path
 
 import pytest
@@ -20,6 +21,10 @@ ROOT = Path(__file__).resolve().parent.parent
 def _write(tmp_path: Path, doc: dict) -> Path:
     p = tmp_path / "cfg.yaml"
     p.write_text(yaml.safe_dump(doc, allow_unicode=True), encoding="utf-8")
+    # ⚠️ 交易规则的唯一权威是政策文件（2026-12-12 的决定）——
+    #    配置旁边没有政策文件 ⇒ `ci.config.load` **硬失败**（不静默回退）。
+    #    ⇒ 这里把仓库里那份真政策复制过去。
+    shutil.copy(ROOT / "config" / "trading-policy.yaml", tmp_path / "trading-policy.yaml")
     return p
 
 

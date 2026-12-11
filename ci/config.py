@@ -96,6 +96,9 @@ class AppConfig:
     gateway: GatewayConfig
     timezone: str = "Asia/Shanghai"
     raw: dict = field(default_factory=dict)
+    # ⚠️ 交易规则政策（唯一权威来源）。类型刻意写成 `Any`：
+    #    `ci.v3.trading_policy` 不该被 `ci.config` 硬依赖（避免包初始化循环）。
+    trading_policy: Any = None
 
     @property
     def evidence_dir(self) -> Path:
@@ -124,6 +127,40 @@ def _assert_subscription_only(targets: list[ModelTarget], cfg_path: Path) -> Non
         )
 
 
+
+def _load_trading_policy_for(cfg_path: Path):
+    """为某个配置文件找到并读出交易规则政策。
+
+    ⚠️ 政策文件路径的来源：
+      ① 环境变量 `CI_TRADING_POLICY`（显式指定，最高优先级）
+      ② 配置同目录的 `v3.yaml` 的 `trading_policy.path`
+      ③ 配置同目录的 `trading-policy.yaml`（默认名）
+
+    ⚠️ **读不到就抛**——不静默回退到代码默认值。
+    （静默回退 = 又变成"代码里的默认值说了算"，政策文件就只是一张纸。）
+    """
+    from ci.v3.trading_policy import (  # 延迟导入：避免包初始化循环
+        DEFAULT_POLICY_FILENAME,
+        TradingPolicyError,
+        load_policy,
+    )
+
+    env = os.environ.get("CI_TRADING_POLICY")
+    if env:
+        return load_policy(env)
+
+    sibling = Path(cfg_path).parent / DEFAULT_POLICY_FILENAME
+    if sibling.exists():
+        return load_policy(sibling)
+
+    # 退到 v3.yaml 的引用
+    v3 = Path(cfg_path).parent / "v3.yaml"
+    if v3.exists():
+        return load_policy(v3)
+    raise TradingPolicyError(
+        f"找不到交易规则政策文件（{sibling} 不存在，{v3} 也没有）——"
+        f"交易规则必须有唯一权威来源，不能回退到代码默认值")
+
 def load(path: str | Path | None = None) -> AppConfig:
     cfg_path = Path(path) if path else Path(os.environ.get("CI_CONFIG", ROOT / "config" / "default.yaml"))
     with open(cfg_path, "r", encoding="utf-8") as fh:
@@ -140,7 +177,13 @@ def load(path: str | Path | None = None) -> AppConfig:
         **{k: v for k, v in router_raw.items() if k in RouterConfig.__dataclass_fields__},
     )
 
-    broker = BrokerConfig(**{k: v for k, v in raw.get("broker", {}).items()
+    # ⚠️ 交易规则的**唯一权威**是 `trading-policy.yaml`
+    #    （用户 2026-12-12 的决定：v3.yaml 引用的受保护交易规则配置）。
+    #    ⇒ 这里**不用** raw["broker"] 当权威（那是配置里的重复副本，会漂移）；
+    #      权威值从政策文件来。
+    #    ⇒ 但政策文件路径由 `v3.yaml` 的 `trading_policy.path` 决定。
+    policy = _load_trading_policy_for(cfg_path)
+    broker = BrokerConfig(**{k: v for k, v in policy.broker_params().items()
                              if k in BrokerConfig.__dataclass_fields__})
     gw_raw = raw.get("gateway", {})
     gateway = GatewayConfig(**{k: v for k, v in gw_raw.items()
@@ -149,6 +192,7 @@ def load(path: str | Path | None = None) -> AppConfig:
         gateway.token = os.environ.get(gw_raw.get("token_env", "CI_GATEWAY_TOKEN"), "")
 
     cfg = AppConfig(
+        trading_policy=policy,
         env=raw.get("env", "dev"),
         data_root=base,
         db_path=base / "ci.db",

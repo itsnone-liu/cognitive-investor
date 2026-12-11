@@ -41,7 +41,8 @@ def build(config_path: str | Path | None = None, *, with_runner: bool = True) ->
     cfg = load(config_path)
     router = ModelRouter(cfg.router, cfg.data_root / "audit")
     gateway = GatewayClient(cfg.gateway.base_url, cfg.gateway.token, cfg.gateway.timeout_s)
-    broker = Broker(cfg.db_path, cfg.broker)
+    # ⚠️ 把**交易规则政策**传给 broker——时间窗以政策为准（R0.5-b）。
+    broker = Broker(cfg.db_path, cfg.broker, policy=cfg.trading_policy)
     cognition = CognitionStore(cfg.db_path, cfg.cognition_dir)
     account = (cfg.raw.get("account") or {})
     account_id = account.get("id", "alpha")
