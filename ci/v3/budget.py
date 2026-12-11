@@ -232,6 +232,27 @@ class BudgetGateway:
         return {"reservation_id": res.id, "status": status, "charged": charged,
                 "released": 0, "unknown_calls": unknown_count}
 
+    def load(self, reservation_id: str) -> Reservation:
+        """按 id 取回预留的**权威**记录。
+
+        ## 为什么需要这个方法（2026-12-12）
+
+        结算方（DSH 侧的预算插件）只拿着 `reservation_id`——它没有、也不该有
+        day/pool/reserved 这些字段（那是账本自己的事实）。
+        若调用方自己拼一个 `Reservation` 传进来，`day`/`pool`/`reserved`
+        会是错的 ⇒ 结算会写到错误的池子、差额释放量也会算错
+        （实测：charged 正确但 released 变成负数，calls 表按模型汇总也是空的）。
+
+        ⇒ **账本的字段只能来自账本自己**。调用方给 id，本方法读权威行。
+        """
+        row = self._conn.execute(
+            "SELECT id,day,pool,reserved FROM reservations WHERE id=?",
+            (reservation_id,)).fetchone()
+        if row is None:
+            raise ValueError(f"未知预留: {reservation_id}")
+        return Reservation(id=row["id"], day=row["day"], pool=row["pool"],
+                           reserved=int(row["reserved"]))
+
     def void(self, res: Reservation, note: str = "") -> None:
         """取消预留（例如调用前就失败、根本没发出请求）。已发请求不得 void。"""
         with self._lock, self._conn:
