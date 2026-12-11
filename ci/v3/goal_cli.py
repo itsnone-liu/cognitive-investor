@@ -183,6 +183,20 @@ def _service_socket_path() -> str | None:
     return path or None
 
 
+#: 本进程打开、需要在退出时关掉的 store（见 _build_store 里的说明）。
+_OPEN_STORES: set[Any] = set()
+
+
+def _close_all_stores() -> None:
+    """关掉本次运行打开的所有 store。"""
+    while _OPEN_STORES:
+        st = _OPEN_STORES.pop()
+        try:
+            st.close()
+        except Exception:               # noqa: BLE001
+            pass
+
+
 def _build_store(*, strict_root: bool = False,
                  require_explicit_db: bool = False) -> GoalStore:
     """构造 GoalStore：解析数据库路径、根目标，接入认知校验。
@@ -202,6 +216,12 @@ def _build_store(*, strict_root: bool = False,
         db_path = _resolve_goals_db()
     root_goal = _load_root_goal(strict=strict_root)
     store = GoalStore(db_path, root_goal=root_goal)
+    # ⚠️ **连接必须关**：账本服务每个请求都建一个 store，
+    #    不关会泄漏连接、其中一个可能**持有写锁**
+    #    ⇒ 别的进程写同一本库时报 "database is locked"
+    #    （2026-12-12 实测：模型网关记 usage 一直失败，
+    #      而错误被 except:pass 吞了 ⇒ 账本永远是 0 ⇒ 额度闸门形同虚设）。
+    _OPEN_STORES.add(store)
 
     validators = _build_cognition_validators()
     if validators is not None:
@@ -746,7 +766,14 @@ def main(argv: list[str] | None = None) -> int:
         params = parse_fn(argv[1:])
         # 全局开关对所有子命令生效（读权威根目标，缺了就显式失败）。
         params["strict_root"] = strict_root
-        return cmd_fn(params)
+        try:
+            return cmd_fn(params)
+        finally:
+            # ⚠️ 关掉 store：账本服务每个请求都建一个，
+            #    不关会一直留着、可能**持有写锁**
+            #    ⇒ 别的进程写同一本账报 "database is locked"
+            #    （2026-12-12 实测：模型网关记 usage 一直失败）。
+            _close_all_stores()
     except (ValueError, TypeError) as e:
         return _fail(f"参数解析错误: {e}")
     except GoalError as e:

@@ -512,6 +512,14 @@ class GoalStore:
         return f"{last_id}:{count}"
 
     # ---------------- 内部 ----------------
+    def close(self) -> None:
+        """关掉底层连接（账本服务每次请求都建一个 store，不关会泄漏）。"""
+        try:
+            self._conn.close()
+        except Exception:                   # noqa: BLE001
+            pass
+
+
     def _migrate_columns(self) -> None:
         """给已有的 goals 表补上后加的列。
 

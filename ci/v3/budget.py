@@ -122,6 +122,13 @@ class BudgetGateway:
         self._lock = threading.RLock()
         self._conn.row_factory = sqlite3.Row
         self._conn.executescript(SCHEMA)
+        # ⚠️ **WAL**：让"读"不挡"写"。
+        #    账本服务（dorgu）长期开着 budget.db；模型网关（另一个进程）
+        #    要写同一本账。默认的 rollback journal 是**一人写**⇒ 报
+        #    "database is locked"（2026-12-12 实测：网关记 usage 一直失败）。
+        #    WAL 下读者不挡写者 ⇒ 两边能共存。
+        self._conn.execute("PRAGMA journal_mode=WAL")
+        self._conn.execute("PRAGMA busy_timeout=15000")
         self._conn.commit()
         self._migrate_columns()
 
@@ -522,9 +529,17 @@ class BudgetGateway:
             " VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
             (f"rc_{uuid.uuid4().hex}", "", day, pool, provider, model, "",
              int(input_tokens), int(output_tokens), 0, 0, cost_basis, note, _now()))
+        # ⚠️ 已结算额住在 `reservations.spent` 里（`pools` 只有上限）⇒
+        #    要让 `used()` 算得到它，得建一条**已结算**的预留记录。
+        #    （2026-12-12 实测：先写成 "UPDATE pools SET spent_tokens..." ⇒
+        #     报 "no such column: spent_tokens" ⇒ 账本一直是 0。）
+        rid = f"rc_{uuid.uuid4().hex}"
         self._conn.execute(
-            "UPDATE pools SET spent_tokens = spent_tokens + ? WHERE day=? AND pool=?",
-            (actual, day, pool))
+            "INSERT INTO reservations(id,day,pool,reserved,spent,status,meta_json,"
+            "created_at,settled_at) VALUES(?,?,?,?,?,'settled',?,?,?)",
+            (rid, day, pool, actual, actual,
+             json.dumps({"note": note, "source": "record_usage"}, ensure_ascii=False),
+             _now(), _now()))
         self._conn.commit()
         return {"charged": actual, "day": day, "pool": pool}
 
@@ -601,3 +616,18 @@ class BudgetGateway:
             yield self
         finally:
             self._conn.close()
+
+    def close(self) -> None:
+        """关掉底层连接。
+
+        ## 为什么需要（2026-12-12 实测）
+
+        账本服务**每个请求**开一个 `BudgetGateway`；不关的话连接会一直留着，
+        其中一个可能**持有写锁** ⇒ 别的进程写同一本账时报
+        "database is locked"（实测：网关记 usage 一直失败，
+        而 `except: pass` 把这个错误吞了 ⇒ 账本永远是 0 ⇒ 闸门形同虚设）。
+        """
+        try:
+            self._conn.close()
+        except Exception:                       # noqa: BLE001
+            pass

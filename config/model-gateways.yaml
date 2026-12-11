@@ -1,0 +1,20 @@
+# 模型网关的上游表（R0.5 步骤 4）。
+#
+# ⚠️ **这里绝对不能出现 key 本身**——只写"环境变量名"。
+#    key 由网关进程在**运行时**从自己的环境里取，
+#    Alpha 那个身份读不到这个文件（它的 ACL 是只读，且没有 key）。
+#
+# ⇒ Alpha 只知道网关地址（http://127.0.0.1:8788/v1），不知道真 key，
+#   也不知道真 provider 的地址。
+
+providers:
+  glm-coding:
+    base_url: https://open.bigmodel.cn/api/coding/paas/v4/chat/completions
+    api_key_env: GLM_API_KEY
+    model_map:
+      # DSH 侧的模型名 → 真上游的模型名。
+      # ⚠️ 空的话，网关按**模型名**找不到上游（上游表是按 provider 名建的）。
+      glm-5.3: glm-5.3
+      glm-5-turbo: glm-5-turbo
+      glm-4.7: glm-4.7
+    timeout_s: 120

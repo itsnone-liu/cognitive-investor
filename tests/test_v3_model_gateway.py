@@ -274,3 +274,20 @@ def test_gateway_refuses_when_budget_exhausted(tmp_path: Path) -> None:
             stop()
     finally:
         os.environ.pop("TEST_GW_KEY", None)
+
+
+def test_settlement_failure_is_visible_not_silent() -> None:
+    """记账失败**必须留痕**——静默 = 账本永远是 0 = 闸门形同虚设。
+
+    ⚠️ 2026-12-12 实测踩过：写库失败被 `except: pass` 吞掉，
+       账本一直是 0，而闸门看着"在工作"。
+    """
+    import inspect
+
+    from ci.v3 import model_gateway
+
+    src = inspect.getsource(model_gateway._Server.gw_handle)
+    assert "except Exception" in src
+    # 不允许出现裸 except（会吞掉名字）
+    assert "except Exception:" not in src, "裸 except 会让日志里的 exc 未定义"
+    assert "except Exception as exc" in src

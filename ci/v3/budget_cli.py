@@ -88,7 +88,30 @@ def _gateway(*, write: bool) -> BudgetGateway:
         raise ValueError(
             "写操作必须显式指定预算库：请设置环境变量 CI_BUDGET_DB"
             "（指向要写入的 budget.db）。不指定就默认写真实库这件事在目标库上已经踩过。")
-    return BudgetGateway(db)  # type: ignore[arg-type]
+    # ⚠️ **连接必须关**：账本服务每个请求都会开一个，
+    #    不关的话连接会一直留着、其中一个可能**持有写锁**
+    #    ⇒ 别的进程写同一本账时报 "database is locked"
+    #    （2026-12-12 实测：模型网关记 usage 一直失败，
+    #      而错误被 except:pass 吞了 ⇒ 账本永远是 0 ⇒ 额度闸门形同虚设）。
+    gw = BudgetGateway(db)  # type: ignore[arg-type]
+    _OPEN_GATEWAYS.add(gw)
+    return gw
+
+
+def _close_all() -> None:
+    """关掉本次运行打开的所有连接。
+
+    ⚠️ 账本服务每个请求都会开一个 `BudgetGateway`；不关的话连接一直留着，
+    其中一个可能**持有写锁** ⇒ 别的进程写同一本账时报 "database is locked"
+    （2026-12-12 实测：模型网关记 usage 一直失败，而错误被 `except: pass`
+    吞了 ⇒ 账本永远是 0 ⇒ 额度闸门形同虚设）。
+    """
+    while _OPEN_GATEWAYS:
+        gw = _OPEN_GATEWAYS.pop()
+        try:
+            gw.close()
+        except Exception:                       # noqa: BLE001
+            pass
 
 
 def _arg(argv: list[str], name: str, default: str | None = None) -> str | None:
@@ -266,6 +289,8 @@ def _service_socket_path() -> str | None:
 
 
 
+_OPEN_GATEWAYS: set = set()
+
 _SUBCOMMANDS = {
     "reserve": _cmd_reserve,
     "settle": _cmd_settle,
@@ -300,7 +325,13 @@ def main(argv: list[str] | None = None) -> int:
         print(json.dumps(out, ensure_ascii=False))
         return 0 if out.get("ok") else 2
     try:
-        return _SUBCOMMANDS[sub]({"argv": argv[1:]})
+        try:
+            return _SUBCOMMANDS[sub]({"argv": argv[1:]})
+        finally:
+            # ⚠️ 每次 CLI 调用结束都要关连接——
+            #    否则账本服务里堆积的连接会持有写锁，
+            #    别的进程写同一本账就报 "database is locked"。
+            _close_all()
     except (ValueError, TypeError) as exc:
         return _fail(f"参数解析错误: {exc}")
     except Exception:

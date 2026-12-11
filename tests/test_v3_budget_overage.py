@@ -168,3 +168,19 @@ def test_cli_calibration_subcommand(tmp_path: Path) -> None:
     assert code == 0
     assert "?/m1" in cal["models"]
     assert cal["models"]["?/m1"]["samples"] == 1
+
+
+def test_record_usage_is_counted_by_used(tmp_path) -> None:
+    """`record_usage` 记的账要被 `used()` 算进去。
+
+    ⚠️ 网关那一侧的消耗**没有预留**（钱已经花了），
+    如果 `used()` 不认它，网关那道闸门就永远看不到消耗。
+    """
+    from ci.v3.budget import BudgetGateway
+
+    gw = BudgetGateway(tmp_path / "b.db")
+    gw.set_limit("2026-12-12", 1000)
+    gw.record_usage("2026-12-12", input_tokens=300, output_tokens=20)
+    spent, held = gw.used("2026-12-12")
+    assert spent == 320, spent
+    assert held == 0, held

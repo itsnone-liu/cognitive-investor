@@ -220,7 +220,15 @@ class _Server(ThreadingHTTPServer):
         import urllib.request
 
         model = str(payload.get("model") or "")
+        # ⚠️ 两种命中方式：
+        #    ① 模型名**就是** provider 名（上游表直接用它做 key）；
+        #    ② 模型名在某个 provider 的 `model_map` 里（"网关名→上游名"）。
         upstream = self.gw_upstreams.get(model)
+        if upstream is None:
+            for cand in self.gw_upstreams.values():
+                if model in (cand.model_map or {}):
+                    upstream = cand
+                    break
         if upstream is None:
             handler._send(400, {"error": {
                 "message": f"网关不代理该模型: {model}",
@@ -290,10 +298,13 @@ class _Server(ThreadingHTTPServer):
                             provider=upstream.name,
                             model=str(payload.get("model") or ""),
                             pool=self.gw_pool, note="model-gateway")
-        except Exception:                 # noqa: BLE001
+        except Exception as exc:         # noqa: BLE001
             # ⚠️ 记账失败**不许**把用户的回答弄丢（上游已经付过钱了）。
             #    账本会因此少记这一笔——但那比"把回答弄丢"好。
-            pass
+            # ⚠️ 但**不能静默**：静默 = 账本永远是 0 = 闸门形同虚设
+            #    （2026-12-12 实测踩过：写库失败被吞掉，
+            #      账本一直是 0，而闸门看着"在工作"）。
+            print(f"[model-gateway] 记账失败: {exc}", flush=True)
 
 
 def _safe_json(raw: bytes) -> dict:
