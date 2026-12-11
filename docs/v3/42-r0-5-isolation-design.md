@@ -1,0 +1,267 @@
+# R0.5 最小运行边界隔离：设计与可行性（2026-12-12）
+
+> 对应架构调整方案 §6.3、§R0.5（「插入一个 R0.5：最小运行边界隔离」）。
+>
+> **状态**：步骤 1–2 已落地并**实测通过**（Windows 上以真实身份跑探针验证）；
+> 步骤 3–4（受限服务接口、模型网关）待做。
+
+---
+
+## 0. 结论
+
+**可行，且不需要虚拟机或容器。** 小白马上三项关键能力都实测可用：
+
+| 能力 | 实测 | 用在哪 |
+|---|---|---|
+| 创建**本地非管理员账户** | ✅ `alpha-svc` SID `S-1-5-21-...-1004`，只入 Users 组 | Alpha 的运行身份 |
+| 以该身份**非交互启动进程** | ✅ `schtasks /ru alpha-svc`（需授予"批处理登录"权利） | 跑 alpha 回合 |
+| **NTFS ACL 表达只读隔离** | ✅ 见 §1 | 权威库/配置/凭据对 Alpha 只读 |
+
+⚠️ 一个 Windows 语义要点（决定了隔离怎么写）：
+**ACL 里允许项优先于拒绝项** ⇒ "只读"不能用 `DENY Write` 实现
+（会被 Allow 盖过），必须**只列允许项**（把写权限从允许列表里去掉）。
+
+**落地后的实测结果**（以 alpha-svc 真实身份跑探针）：
+
+```
+IDENTITY: MINGT\alpha-svc
+DENIED   write  D:\dsh\ci\data\goals.db          ← 权威目标库
+DENIED   write  D:\dsh\ci\data\budget.db          ← 权威预算账本
+DENIED   write  D:\dsh\ci\config\v3.yaml         ← 根目标权威配置
+DENIED   write  D:\dsh\env\bridge.env             ← 凭据
+DENIED   write  D:\dsh\home\profiles\ci\...        ← 生产桥配置
+DENIED   write  D:\dsh\home\profiles\alpha\...     ← alpha 自己的配置
+DENIED   write  D:\dsh\dsh-feishu\plugins          ← 插件目录
+DENIED   write  D:\dsh\ci\cognitive-investor       ← CI 源码
+WRITABLE write  D:\dsh\alpha\work                 ← Alpha 自己的工作空间 ✅
+readable read   D:\dsh\ci\data\goals.db           ← 仍可读（要读目标）
+```
+
+⇒ **控制面写不进去，但读得到；自己的活动空间完全自由。**
+
+⚠️ **一个必须记住的坑**：ACL 改完后，`dorgu` 自己一度连 CI 源码都读不了
+（`PermissionError: ci/__init__.py`）——因为对目录用带 `(OI)(CI)` 继承标志的
+`/grant:r` 会**清空子文件已有的 Access 条目**（SDDL 变成 `D:PAI`）。
+⇒ 修法：对树里**每个文件**再 `/grant` 一次（不带继承标志）。
+⇒ **纪律**：ACL 改动后必须跑一遍"生产身份仍能工作"的回归，
+不能只看目标身份有没有被挡住。
+
+
+---
+
+## 1. 三个隔离目标（用户 §R0.5 的表述）
+
+> ① Alpha 使用独立的非管理员运行身份，拥有自己的 DSH 工作目录和研究空间。
+> ② 权威配置、账本、生产桥、凭据和运行时控制代码不能由 Alpha 直接修改。
+> ③ Alpha 通过受保护的服务接口行使合法的目标管理、模型调用及其他控制面操作。
+
+### ① 独立身份
+
+- 新建本地账户（如 `alpha-svc`），**只入 Users 组，不入 Administrators**。
+- Alpha 的 DSH 工作目录移到 `D:\dsh\alpha\home`（自己的 `DSH_HOME`），
+  与生产的 `D:\dsh\home`（桥的 profile）分开。
+- 研究空间另给（如 `D:\dsh\alpha\work`），Alpha 完全可写。
+
+### ② 控制面只读
+
+对 Alpha 身份**只列允许项**：
+
+| 资源 | 给 Alpha 的权限 |
+|---|---|
+| `D:\dsh\ci\data\goals.db` / `budget.db` / `cognition.db` | **Read**（写只能经服务） |
+| `D:\dsh\ci\config\v3.yaml`、`config\trading-policy.yaml` | **Read** |
+| `D:\dsh\env\bridge.env`（凭据） | **无**（完全不可见） |
+| `D:\dsh\home\profiles\ci\cordis.patch.yml`（生产桥） | **无** |
+| `D:\dsh\dsh-feishu\plugins\*.js`（运行时控制代码） | **Read** |
+| `D:\dsh\ci\cognitive-investor\ci\**`（业务逻辑） | **Read** |
+
+⚠️ `Authenticated Users -> Modify` 必须去掉——它是**继承**来的，
+对 `D:\dsh` 整棵树生效。
+
+### ③ 受限服务接口
+
+用户指出的关键点（我完全同意）：
+
+> 现有的 `goal_cli` 和 `budget_cli` 虽然具有结构校验能力，
+> 但它们本身不构成权限隔离。如果 Alpha 能以自己的身份启动 CLI 并直接写 SQLite，
+> 那么它也可以绕过 CLI 写 SQLite。
+
+⇒ **服务进程持有权威库**，Alpha 只与它说话：
+
+```
+Alpha (alpha-svc 身份)
+   │  HTTP over localhost（token 认证）
+   ▼
+control-service (以有写权限的身份运行，持有权威库)
+   │  复用现有 Python 业务逻辑
+   ▼
+goals.db / budget.db
+```
+
+- 服务复用 `ci/v3/goals.py`、`ci/v3/budget.py`（**不重写业务逻辑**）。
+- 服务只暴露**白名单子命令**（propose/revise/set_status/…），
+  不是通用 SQLite 通道。
+- 服务只监听 `127.0.0.1`，token 用**只 Alpha 与服务都知道**的凭据
+  （不是 `bridge.env` 里的那个）。
+
+### ④ 模型凭据（Alpha 不得能绕过预算网关）
+
+> 如果模型 API 凭据直接暴露在 Alpha 可以读取的环境变量中，
+> 那么 Alpha 理论上可以绕过 DSH 预算网关直接请求模型。
+
+⇒ 现状正是这样（`bridge.env` 里的 `GLM_API_KEY` 等被 Alpha 的
+`--env-file` 加载进环境）。
+
+#### 已核实的事实（2026-12-12，读 DSH 源码）
+
+**① DSH 取 key 的路径有"服务优先、环境兜底"两级**：
+
+`dsh-llm-pi-ai/lib/index.js:2185-2196` `authContextFrom`：
+
+```javascript
+async env(name) {
+    if (isCredentialRefName(name)) {
+        const hit = await ctx.get("credentials")?.resolve(credentialRef(name));
+        if (hit !== void 0) return hit.value;   // ← 先问 credentials 服务
+    }
+    return launchEnvironmentOf(ctx).get(name)?.value;   // ← 兜底才读进程环境
+}
+```
+
+⇒ **只要 `ctx.credentials` 能解出这个 key，Alpha 的进程环境里就不需要它。**
+
+**② 但文件型凭据库单独用不够** —— `dsh-credentials-local` 的 README 自己写明：
+
+> Only your OS user can read the file, but **agent tool processes run as that
+> same user**, so this store **cannot isolate secrets from the agent**.
+
+⇒ "key 不在环境里"可以做到（把 `GLM_API_KEY` 从 alpha 的 env 去掉，
+改由 credentials 服务持有）；但"Alpha 完全读不到 key"做不到，
+除非 key 存在 **Alpha 身份无权读取**的地方。
+
+**③ 于是三条路的取舍变了**：
+
+| 方案 | 做法 | 能否做到 | 代价 |
+|---|---|---|---|
+| A | Alpha 环境不给 key；由**服务**代为转发模型请求 | ✅ 可行 | 服务要实现模型转发 |
+| B | key 交给 `ctx.credentials`（由**服务**持有），DSH 从服务取 | ⚠️ **只解决"不在环境里"** | Alpha 身份若能读该文件，仍可拿到 key |
+| **B+** | B + 把凭据文件放到 **Alpha 身份无权读取**的路径（ACL） | ✅ **推荐** | 需要 Alpha 以独立身份运行（§2 步骤 1-2） |
+| C | 给 Alpha 受限 key（限模型/限额度） | 依赖供应商 | 额度难与预算账本对齐 |
+
+⇒ **推荐 B+**：独立身份 + 凭据文件 ACL ⇒ Alpha 读不到 key；
+DSH 通过服务/凭据接口拿到 key ⇒ 正常请求照走，**且 DSH 侧 `llm/stream` 的
+预算拦截仍然有效**（usage 照样回到 DSH）。
+但要注意：**Alpha 读不到 key ≠ Alpha 不能绕过预算**——
+它仍可能通过别的出口。⇒ 真正的兜底是**模型网关**（下面 §3.3）。
+
+#### 关于模型网关
+
+小白马上现存的 `sse_proxy.py` 是 **raw CONNECT 隧道**（无 TLS 拦截），
+不能当模型网关用。⇒ 需要新建一个真正持有 key 并做额度检查的本地网关。
+
+#### DSH 侧的能力边界
+
+`ctx.credentials` 是 DSH 的 service ⇒ 若 Alpha 与生产桥跑在**不同身份**，
+credentials 的文件 store 就能用 ACL 隔开。
+但若两者仍同身份（当前状态），**文件权限做不到隔离**
+（README 明说：agent 的工具进程与它同用户）。
+
+⇒ 这条反过来印证了 §2 的步骤 1（独立身份）是**前置**，
+不是可选优化。
+
+---
+
+## 2. 实测验收（2026-12-12，以真实身份跑探针）
+
+不是看配置，是**真的以 `alpha-svc` 身份去写**，看操作系统拦不拦得住。
+
+### 落地的东西
+
+| 项 | 值 |
+|---|---|
+| 运行身份 | `MINGT\alpha-svc`（本地账户，只在 `BUILTIN\Users`，**不在** Administrators） |
+| 密码 | 随机生成、不落盘（只用于 `schtasks /ru` 预约） |
+| Alpha 的 DSH_HOME | `D:\dsh\alpha\home`（属主 alpha-svc） |
+| Alpha 的工作空间 | `D:\dsh\alpha\work`（属主 alpha-svc，可写） |
+| 计划任务 | `schtasks` + `/ru alpha-svc`（与小白马现有桥的启动方式一致） |
+
+### 探针结果（以 alpha-svc 身份实测）
+
+```
+IDENTITY: MINGT\alpha-svc
+DENIED  write  D:\dsh\ci\data\goals.db
+DENIED  write  D:\dsh\ci\data\budget.db
+DENIED  write  D:\dsh\ci\config\v3.yaml
+DENIED  write  D:\dsh\env\bridge.env
+DENIED  write  D:\dsh\home\profiles\ci\cordis.patch.yml
+DENIED  write  D:\dsh\home\profiles\alpha\cordis.patch.yml
+DENIED  write  D:\dsh\dsh-feishu\plugins
+DENIED  write  D:\dsh\ci\cognitive-investor
+WRITABLE  write  D:\dsh\alpha\work
+readable  read  D:\dsh\ci\data\goals.db
+readable  read  D:\dsh\ci\config\v3.yaml
+readable  read  D:\dsh\env\bridge.env
+```
+
+⇒ **控制面 8/8 写入被拒；工作空间可写；目标与配置可读。**
+这正是用户 §R0.5 要的三条（独立身份 / 控制面只读 / 合法操作可用）。
+
+### 回归检查（生产身份仍能工作）
+
+| 检查 | 结果 |
+|---|---|
+| `goals.db` / `budget.db` 完整性 | ✅ `PRAGMA integrity_check = ok`（goals 7 / reservations 175 / calls 175） |
+| 生产桥进程 | ✅ 存活（pid 36940），WebSocket 已连 |
+| `budget_cli report`（dorgu 身份） | ✅ 正常输出 |
+| CI 源码树（dorgu 身份） | ✅ 可读可执行 |
+
+### 途中踩到的三个坑（都写进代码/注释了）
+
+1. **`Set-Acl` 在目录上不传播到已有子文件**
+   ⇒ 第一次"改好了"的 ACL 其实没落到 `goals.db` 上，探针照样写成功。
+2. **带 `(OI)(CI)` 继承标志的 `icacls /grant:r` 会清空子文件的 Access 条目**
+   ⇒ `dorgu` 连自己的 CI 源码都读不了（`PermissionError: ci/__init__.py`）。
+   ⇒ 修法：对树里每个文件再 `/grant` 一次（不带继承标志）。
+3. **`schtasks /ru` 需要"作为批处理作业登录"权限**
+   ⇒ 该权限默认**不含**新建的本地账户 ⇒ 报"用户名或密码不正确"。
+   ⇒ 用 `secedit /export|configure /areas USER_RIGHTS` 把账户 SID 加进
+   `SeBatchLogonRight`（**SID 要取对**：早期一次误授到了别的账户）。
+   ⚠️ 该账户无交互登录权（`New-LocalUser` 默认），只够跑计划任务。
+
+
+## 3. 实施顺序（最小步进，每步可验证）
+
+1. **建身份与目录**：本地账户 `alpha-svc` + `D:\dsh\alpha\{home,work}`；
+   验证 `whoami` 与目录属主。
+2. **收 ACL**：先在**副本**上试（`D:\dsh\alpha-test\`），
+   验证 Alpha 身份**写不进去**、读得到。
+3. **装服务**：服务进程持有权威库，先只实现 `report`（只读）与
+   `goal propose`（写），验证 Alpha 通过服务能写、直接写不行。
+4. **切 alpha profile**：`DSH_HOME` 指到 Alpha 自己的 home；
+   `goal-inject` / `goal-tools` 改为**调服务**而不是本地 CLI。
+5. **处理凭据**：按上面 ①/②/③ 选一个，跑通后 Alpha 环境里不再有明文 key。
+6. **验收**：见 §4。
+
+---
+
+## 4. 对当前部署的影响（诚实记录）
+
+- **CI 生产桥（`--profile ci`）不受影响**：它继续用 `dorgu` 身份、
+  `D:\dsh\home`、自己的 `D:\dsh\ci\feishu` 数据目录。
+- **alpha profile 会被改**：DSH_HOME、目标/预算的访问方式、凭据来源。
+- **处暑**不受影响（它只读自己的副本）。
+
+---
+
+## 5. 验收清单（方案 §9.1 对应）
+
+| 场景 | 验收 |
+|---|---|
+| Alpha 直接写权威库 | **必须失败**（用 Alpha 身份实测） |
+| Alpha 改 `v3.yaml` / 交易策略 | **必须失败** |
+| Alpha 读 `bridge.env` | **必须失败** |
+| Alpha 改生产桥 patch / 插件 | **必须失败** |
+| Alpha 通过服务写目标 | **必须成功**（与之前等价） |
+| Alpha 绕过服务直接写 SQLite | **必须失败** |
+| Alpha 用自己的 key 直连模型 | **必须失败**（或被额度限制住） |
+| Alpha 在自己的工作空间里写代码/跑脚本 | **必须成功**（不要变成审批制） |
