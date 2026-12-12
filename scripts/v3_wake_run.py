@@ -36,6 +36,7 @@ import os
 import subprocess
 import sys
 import time
+from datetime import datetime
 from pathlib import Path
 from typing import Any
 
@@ -217,6 +218,12 @@ def main(argv: list[str] | None = None) -> int:
                          "grantWrite 报 Win32 5（2026-12-12 实测）。"
                          "留空则自动取 DSH_HOME 同级的 work 目录。")
     ap.add_argument("--timeout", type=int, default=3600)
+    ap.add_argument("--activity-dir", default="",
+                    help="Alpha 的活动状态目录（next_wake.json / checkpoint.md / run.json）")
+    ap.add_argument("--ignore-wake-intent", action="store_true",
+                    help="忽略 Alpha 的唤醒意图（调试/保底用）")
+    ap.add_argument("--fallback-minutes", type=int, default=0,
+                    help="保底唤醒间隔（分钟）；0=不启用。Alpha 明确安排了休眠时不打断它。")
     ap.add_argument("--log", default="")
     ap.add_argument("--release-token", default="",
                     help="只放锁不唤醒（配合 --status 用）")
@@ -274,6 +281,31 @@ def main(argv: list[str] | None = None) -> int:
             print(json.dumps({"reap_error": str(exc)}, ensure_ascii=False), file=sys.stderr)
 
     # ── 1. 前置检查 ──────────────────────────────────────────
+    # ── 0.5 自主活动意图：Alpha 自己安排的下次醒来时间 ──────────
+    # ⚠️ **Runtime 不审批**这个时间（用户 2026-12-12）：
+    #    > Runtime 不应审批 Alpha 选择的唤醒时间，
+    #    > 也不应判断它提出的唤醒理由是否有价值。
+    #    > 只需要检查实际运行是否满足外部权威约束。
+    # ⇒ 意图没到期就**不启动**任何认知活动（"定期检查文件"≠"定期唤醒大模型"）。
+    if not args.ignore_wake_intent:
+        try:
+            from ci.v3.activity import ActivityStore, RunController
+            _ctl = RunController(ActivityStore(args.activity_dir))
+            _dec = _ctl.decide(now=datetime.now(),
+                              fallback_minutes=args.fallback_minutes)
+            if not _dec.get("start"):
+                # ⚠️ 单行 JSON：调用方（测试、运维脚本）按第一行解析。
+                print(json.dumps({
+                    "woke": False,
+                    "reason": "alpha_asked_to_wait",
+                    "detail": _dec,
+                }, ensure_ascii=False))
+                return 0
+        except Exception as exc:                    # noqa: BLE001
+            # 读不到意图**不该**挡住唤醒——那等于让 Alpha 永远醒不了。
+            print(json.dumps({"wake_intent_error": str(exc)},
+                             ensure_ascii=False), file=sys.stderr)
+
     gate = WakeGate(
         goals_db=goals_db, budget_db=budget_db, lock_path=lock_path,
         root_goal=_load_root_goal(args.root_goal_file),

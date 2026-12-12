@@ -309,9 +309,12 @@ class RunController:
             return {"start": False, "reason": "wake_intent_not_due",
                     "wake_at": intent.wake_at}
 
-        # ③ 没意图 ⇒ 保底检查（防失活，但不该打断明确安排的休眠）
+        # ③ 没意图 ⇒ 正常启动（Alpha 没说要等，那就照常干活）
+        #    ⚠️ `fallback_minutes` 是**保底间隔**：它限制的是
+        #    「没有意图时多久可以起一次」，**不是**「要不要起」。
         if fallback_minutes <= 0:
-            return {"start": False, "reason": "no_intent_no_fallback"}
+            return {"start": True, "reason": "no_intent",
+                    "continuation": "resume"}
         run = self.store.load_run()
         last = getattr(run, "last_wake_at", "") if run else ""
         if last:

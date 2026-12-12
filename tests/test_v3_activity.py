@@ -121,11 +121,15 @@ def test_not_due_intent_does_not_start(tmp_path) -> None:
     assert d["reason"] == "wake_intent_not_due"
 
 
-def test_no_intent_no_fallback_does_not_start(tmp_path) -> None:
-    """没意图且没保底 ⇒ 不启动。"""
+def test_no_intent_starts_normally(tmp_path) -> None:
+    """没意图 ⇒ **照常启动**（Alpha 没说���等，那就别拦它）。
+
+    ⚠️ `fallback_minutes` 限制的是「没意图时多久起一次」，
+    **不是**「要不要起」——这两件事搞反了会让 Alpha 永久失活。
+    """
     d = RunController(ActivityStore(tmp_path)).decide()
-    assert d["start"] is False
-    assert d["reason"] == "no_intent_no_fallback"
+    assert d["start"] is True
+    assert d["reason"] == "no_intent"
 
 
 def test_cli_sleep_and_status(tmp_path, monkeypatch) -> None:
