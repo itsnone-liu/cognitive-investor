@@ -73,6 +73,25 @@ def _resolve_cognition_db() -> Path:
     return _dsh_root() / "data" / "cognition.db"
 
 
+def _resolve_system_a_db() -> Path:
+    """系统 A 的认知库（**唯一权威**）路径。
+
+    ⚠️ 2026-12-12（R1）：认知主体统一之后，**目标引用的校验必须查系统 A**，
+    不能再查 CI 自己那份 `cognition.db`——
+    那份已经不再是权威（它只是迁移的**源**）。
+    ⇒ 查错了 ⇒ Alpha 用系统 A 召回的认知去建目标会被拒。
+
+    路径：`$DSH_LEARNING_DB`（系统 A 自己的约定），否则退回默认位置。
+    """
+    env = os.environ.get("DSH_LEARNING_DB")
+    if env:
+        return Path(env)
+    home = os.environ.get("DSH_LEARNING_HOME")
+    if home:
+        return Path(home) / "learning.db"
+    return Path.home() / ".dsh-learning" / "learning.db"
+
+
 def _resolve_config_path() -> Path:
     """v3 配置路径：${DSH_V3_ROOT:-~/.dsh-v3}/config/v3.yaml"""
     return _dsh_root() / "config" / "v3.yaml"
@@ -114,17 +133,32 @@ def _load_root_goal(*, strict: bool = False) -> dict[str, Any]:
 def _build_cognition_validators() -> tuple[object, object] | None:
     """构造认知引用校验器（存在性 + 状态）。
 
-    如果认知库文件不存在，返回 None（跳过校验）。
-    如果存在，返回 (ref_validator, ref_status) 两个 callable。
-    ref_validator: str -> bool（认知 id 是否存在）
-    ref_status: str -> str | None（认知的状态：active/candidate/superseded/retired）
+    ## 权威是**系统 A**（2026-12-12 R1）
 
-    ⚠️ 2026-12-11 审阅修正：认知库缺失时**不能静默跳过校验**。
+    认知主体统一之后，唯一权威认知库是系统 A 的 `learning.db`
+    （`cognition` 表）。目标引用**必须能在那里查到**。
+
+    ⚠️ 之前这里读的是 CI 自己的 `data/cognition.db` 的 `nodes` 表
+    ——那是迁移前的旧权威。两套并存的后果是：
+    Alpha 能从系统 A 召回认知，但**建/改目标时引用系统 A 的认知会被拒**
+    （"认知主体统一"就只完成了一半）。
+
+    ⇒ 现在只读系统 A。CI 的旧库不再参与校验。
+
+    ## 缺失时**不能静默跳过校验**
+
     原来"库不存在就跳过"意味着：一旦认知库没装好，任何编造的 nd_xxx 都能通过。
-    ⇒ 现在返回一个"全部判否"的校验器（引用一律不通过），
+    ⇒ 返回一个"全部判否"的校验器（引用一律不通过），
     调用方据此要求改用 evidence_note 说明依据——而不是放行假引用。
+
+    ## 状态语义
+
+    系统 A 的 `cognition.status` ∈ {active, candidate, retired}，
+    与 CI 的语义一致（active=已确立 / candidate=候选 / retired=已失效）。
     """
-    cog_path = _resolve_cognition_db()
+    # ⚠️ 2026-12-12（R1 收尾）：**查系统 A**，不再查 CI 本地的 cognition.db。
+    #    认知主体统一之后，CI 那份只是迁移的**源**，不再是权威。
+    cog_path = _resolve_system_a_db()
     if not cog_path.exists():
         def _no_refs(ref_id: str) -> bool:
             return False
@@ -147,9 +181,14 @@ def _build_cognition_validators() -> tuple[object, object] | None:
         return _no_refs, _no_status
 
     def _cache_all() -> dict[str, str]:
-        """一次性加载所有认知 id → status，避免逐个查询。"""
+        """一次性加载系统 A 里所有认知 id → status，避免逐个查询。
+
+        ⚠️ 系统 A 的表是 `cognition`（不是 CI 的 `nodes`）。
+        ⇒ 连历史版本一起查（`superseded`/`retired` 也是合法引用对象，
+        只是**不能**用来支撑新目标——由 status 白名单把关）。
+        """
         try:
-            rows = conn.execute("SELECT id, status FROM nodes")
+            rows = conn.execute("SELECT id, status FROM cognition")
             return {r["id"]: r["status"] for r in rows}
         except sqlite3.Error:
             return {}

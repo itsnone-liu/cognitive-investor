@@ -32,20 +32,33 @@ def _write_yaml(path: Path, root_goal: dict | None = None) -> None:
 
 
 def _init_cognition_db(path: Path, nodes: list[dict] | None = None) -> None:
-    """初始化一个最小认知库，含 nodes 表。"""
+    """初始化一个最小**系统 A** 认知库（`cognition` 表）。
+
+    ⚠️ 2026-12-12（R1）：认知主体统一之后，目标的认知引用校验
+    **查系统 A**（`learning.db` 的 `cognition` 表），不再查 CI 自己的 `nodes`。
+    ⇒ 夹具必须建**系统 A 的表结构**，否则校验器读不到 ⇒ 合法引用被拒。
+    """
     path.parent.mkdir(parents=True, exist_ok=True)
     conn = sqlite3.connect(str(path))
-    conn.execute("""CREATE TABLE IF NOT EXISTS nodes(
-        id TEXT PRIMARY KEY, kind TEXT, title TEXT, claim TEXT,
-        status TEXT NOT NULL DEFAULT 'active', confidence REAL DEFAULT 0.5,
-        revision INTEGER NOT NULL DEFAULT 1, parent_id TEXT,
-        derived_from TEXT, created_at TEXT, updated_at TEXT)""")
+    conn.execute("""CREATE TABLE IF NOT EXISTS cognition(
+        id TEXT PRIMARY KEY, kind TEXT NOT NULL, scope TEXT NOT NULL,
+        machine_id TEXT, project TEXT, content TEXT NOT NULL,
+        evidence_refs TEXT NOT NULL, counterexamples TEXT, related TEXT,
+        supersedes TEXT, status TEXT NOT NULL DEFAULT 'candidate',
+        revision INTEGER NOT NULL DEFAULT 1, confidence REAL NOT NULL DEFAULT 0,
+        created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL)""")
     if nodes:
+        now = 0
         for n in nodes:
             conn.execute(
-                "INSERT OR REPLACE INTO nodes(id,kind,title,claim,status) VALUES(?,?,?,?,?)",
-                (n["id"], n.get("kind", "observation"), n.get("title", ""),
-                 n.get("claim", ""), n.get("status", "active")))
+                "INSERT OR REPLACE INTO cognition"
+                "(id,kind,scope,machine_id,project,content,evidence_refs,status,"
+                "revision,confidence,created_at,updated_at)"
+                " VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
+                (n["id"], n.get("kind", "insight"), "project", None, None,
+                 n.get("claim", "") or n.get("title", ""), "[]",
+                 n.get("status", "active"), n.get("revision", 1),
+                 n.get("confidence", 0.5), now, now))
     conn.commit()
     conn.close()
 
@@ -65,8 +78,10 @@ def ws_with_cog(tmp_path: Path) -> Path:
     """创建带认知库的 workspace。"""
     _write_yaml(tmp_path / "config" / "v3.yaml")
     (tmp_path / "data").mkdir(parents=True, exist_ok=True)
-    _init_cognition_db(tmp_path / "data" / "cognition.db", nodes=[
-        {"id": "nd_test001", "kind": "observation", "title": "测试认知",
+    # ⚠️ 2026-12-12（R1）：认知引用的校验查**系统 A**（唯一权威），
+    #    不是 CI 自己那份 cognition.db —— 那份只是迁移的**源**。
+    _init_cognition_db(tmp_path / "data" / "learning.db", nodes=[
+        {"id": "nd_test001", "kind": "lesson", "title": "测试认知",
          "claim": "用于校验的测试认知", "status": "active"},
     ])
     return tmp_path
@@ -79,6 +94,7 @@ def _run(ws: Path, *args: str) -> tuple[int, dict]:
         **os.environ,
         "CI_GOALS_DB": str(db),
         "DSH_V3_ROOT": str(ws),
+        "DSH_LEARNING_DB": str(ws / "data" / "learning.db"),
     }
     import subprocess
     import sys

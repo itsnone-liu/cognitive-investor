@@ -243,7 +243,7 @@ function migrateAuxiliary(db, ci, storeMod, evidenceById) {
       + `**source_url**: ${row.source_url || ""}\n\n**publisher**: ${row.publisher || ""}\n\n`
       + `**published_at**: ${row.published_at || ""}\n\n**reliability**: ${row.reliability || ""}`
       + `\n\n*(migrated from CI evidence; original id ${row.id})*`,
-      "active", [row.source_url || row.path || row.id]);
+      "candidate", [row.source_url || row.path || row.id]);
   }
 
   for (const row of ci.predictions) {
@@ -252,7 +252,7 @@ function migrateAuxiliary(db, ci, storeMod, evidenceById) {
       + `**source_id**: ${row.source_id || ""}\n\n**criteria**: ${row.criteria || ""}\n\n`
       + `**status**: ${row.status || ""}\n\n**outcome**: ${row.outcome || ""}`
       + `\n\n*(migrated from CI predictions; original id ${row.id})*`,
-      row.status === "confirmed" ? "active" : "candidate", []);
+      "candidate", []);
   }
 
   for (const row of ci.reflections) {
