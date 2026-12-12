@@ -459,7 +459,10 @@ def main(argv: list[str] | None = None) -> int:
         # ⚠️ **Session id 要从 DSH 实际生成的会话里取**——
         #    我们没传 --session-id 时是 DSH 自己铸的（session-<uuid>），
         #    Runtime 事先不知道。
-        _sid = session_id or _newest_session_id(args.dsh_home)
+        # ⚠️ `--dsh-home` 没传时**回落��环境变量**——
+        #    否则 Session id 永远取不到（DSH_HOME 是 DSH 真正用的家目录）。
+        _home = args.dsh_home or os.environ.get("DSH_HOME", "")
+        _sid = session_id or _newest_session_id(_home)
         _st2.save_run(_RS(
             run_id=_run_id,
             status="active",
