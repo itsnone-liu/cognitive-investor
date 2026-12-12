@@ -155,3 +155,42 @@ CI 是 **id + version 字段**（一条行一个版本）。
   ① 探索时能自由调用认知库/召回；
   ② 探索的产出**允许**只进认知库不进目标库；
   ③ **不得**有任何程序按比例/数量/分数驱动探索。
+
+---
+
+## 7. 实施结果（2026-12-12 下午，实测）
+
+### 7.1 迁移了什么
+
+| CI（源：`ci-snapshot.db`） | 数量 | 去向 |
+|---|---|---|
+| `cog_nodes` | 22 | 系统 A `cognition`（+25 个历史版本行） |
+| `cog_versions` | 47 | 沿 `supersedes` 链（版本化） |
+| `cog_edges` | 31 | 系统 A `cognition_rel`（**31/31 全部可映射**） |
+| `evidence` / `problems` / `explanations` | 46/5/18 | 辅助节点 + `research_trail` |
+| `predictions` / `decisions` / `reflections` | 99/55/70 | `research_trail`（seed_kind 区分） |
+| `world_model` / `revision_log` | 56/38 | `research_trail` |
+
+**实测写入**：认知 47 行 + 辅助 238 + 研究痕迹 318 + 关系 30。
+
+⚠️ **幂等**：`research_trail` 没有唯一约束 ⇒ 重复跑会把每条痕迹**再写一遍**
+（实测 198 = 99×2）⇒ 加了 seed_ref 查重；第二次跑验证：955 不变。
+
+⚠️ **迁移前自动备份**（`.pre-r1-<ts>.bak`）。
+
+### 7.2 CI 认知能被系统 A 召回（实测）
+
+    '影子敞口' → nd_5d7c1916df    '资金行为' → nd_f4d2d92be7
+    '风险度量' → nd_ae2a71ba55    'regime'  → nd_0f89137af4
+
+⇒ Alpha **可以自由召回**这些认知，不必先建立派生目标。
+
+### 7.3 目标激活（实测）
+
+    activate   → {"activated": true,  "status": "active"}   ← status 不变
+    deactivate → {"activated": false, "status": "active"}   ← status 不变
+    injection → 三段结构
+
+⚠️ 目标里原先引用的 3 个 `nd_*`（12 位）在**任何库里都不存在**
+（真实节点都是 13 位）⇒ 那是**历史悬空引用**，迁移无从映射。
+已记入 `docs/v3/44`，等目标侧决定怎么办。
