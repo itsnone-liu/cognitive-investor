@@ -427,17 +427,28 @@ class GoalStore:
                 "status": row["status"], "at": now, "scope": scope or "default"}
 
     def deactivate(self, goal_id: str, *, reason: str = "", scope: str = "") -> dict:
-        """把目标移出当前工作集（**不改变存续状态**）。"""
+        """把目标移出当前工作集（**不改变存续状态**）。
+
+        ⚠️ **只影响这个 scope**：别的会话激活了同一个目标时，
+        这里取消激活**不该**把它们的记录一起清掉。
+        ⇒ `last_activated_at` 只在**没有任何 scope 记录**时才置空。
+        """
         row = self._conn.execute(
             "SELECT id, status FROM goals WHERE id=?", (goal_id,)).fetchone()
         if row is None:
             raise GoalError(f"目标不存在: {goal_id}")
         self._conn.execute(
-            "UPDATE goals SET last_activated_at=NULL, updated_at=? WHERE id=?",
-            (_now(), goal_id))
-        self._conn.execute(
             "DELETE FROM goal_activation WHERE goal_id=? AND scope=?",
             (goal_id, scope or "default"))
+        still = self._conn.execute(
+            "SELECT count(*) FROM goal_activation WHERE goal_id=?",
+            (goal_id,)).fetchone()[0]
+        self._conn.execute(
+            "UPDATE goals SET last_activated_at=?, updated_at=? WHERE id=?",
+            (self._conn.execute(
+                "SELECT max(at) FROM goal_activation WHERE goal_id=?",
+                (goal_id,)).fetchone()[0] if still else None,
+             _now(), goal_id))
         self._conn.commit()
         self._log(goal_id, "deactivate", reason=reason)
         return {"goal_id": goal_id, "activated": False,
