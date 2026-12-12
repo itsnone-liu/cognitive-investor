@@ -213,3 +213,28 @@ def test_gateway_without_token_accepts_any_caller(tmp_path: Path, fake_upstream)
             stop()
     finally:
         os.environ.pop("TEST_GW_KEY", None)
+
+
+def test_gateway_reservation_records_owner_pid(tmp_path: Path) -> None:
+    """网关的预留必须记 **owner_pid**——否则 reap 收不掉它。
+
+    ⚠️ 2026-12-12 实测：网关预留没记 owner_pid ⇒ 一笔 122,273 token
+    的预留永远停在 held ⇒ 额度被**假占用**。
+    """
+    from ci.v3.model_gateway import _BudgetGuard
+
+    db = tmp_path / "b.db"
+    gw = BudgetGateway(db)
+    gw.set_limit(budget_day(), 100_000)
+    guard = _BudgetGuard(db)
+    guard.reserve(budget_day(), 1000, 100, meta={
+        "source": "model-gateway", "owner_pid": os.getpid(), "owner_host": "test"})
+
+    conn = sqlite3.connect(db)
+    row = conn.execute("SELECT meta_json FROM reservations").fetchone()
+    conn.close()
+    assert row is not None
+    import json as _json
+    meta = _json.loads(row[0])
+    assert meta.get("owner_pid") == os.getpid()
+    assert meta.get("source") == "model-gateway"

@@ -110,6 +110,15 @@ def load_upstreams(spec_path: str | Path) -> dict[str, Upstream]:
     return out
 
 
+def _host_name() -> str:
+    """本机主机名（写进预留 meta，供跨机共享账本时判死活）。"""
+    import socket
+    try:
+        return socket.gethostname()
+    except Exception:                       # noqa: BLE001
+        return "unknown"
+
+
 # ── 账本日 ───────────────────────────────────────────────────────
 
 def budget_day(now: datetime | None = None, *, offset_hours: int = 8) -> str:
@@ -356,6 +365,9 @@ class _Server(ThreadingHTTPServer):
         if not self.gw_caller_token:
             return True
         given = handler.headers.get("X-CI-Caller-Token", "")
+        if os.environ.get("CI_GATEWAY_DEBUG"):
+            print(f"[model-gateway] incoming headers: "
+                  f"{sorted(handler.headers.keys())}", flush=True)
         if given != self.gw_caller_token:
             print("[model-gateway] caller token mismatch — rejecting", flush=True)
             return False
@@ -402,6 +414,12 @@ class _Server(ThreadingHTTPServer):
                 "source": "model-gateway",
                 "model": model,
                 "provider": upstream.name,
+                # ⚠️ **持有者身份**——`reap_stale` 靠它判断"进程是否还活着"。
+                #   少了它，那笔预留会永远停在 held（额度假占用）。
+                #   （2026-12-12 实测：网关预留没记 owner_pid ⇒ 一笔 122,273
+                #    的预留 reap 不掉。）
+                "owner_pid": os.getpid(),
+                "owner_host": _host_name(),
             })
         except BudgetExceeded as exc:
             handler._send(429, {"error": {"message": str(exc),
