@@ -350,3 +350,18 @@ Alpha 醒来后：
 6. 最后把 `continuation` 设为 **`end`** —— 结束本次活动。
 
 ⇒ 关键：**它没有机械执行测试触发的意图**，而是识别出异常、恢复了真实计划。
+
+### 9.4 收尾修正（2026-12-13）
+
+| 问题 | 修法 |
+|---|---|
+| `run.json` 的 `session_id` 一直是空 | `_newest_session_id(args.dsh_home)` 没传 `--dsh-home` ⇒ 回落环境变量 `DSH_HOME` |
+| 激活挂在 Session 上 ⇒ 换 Session 就丢 | 作用域改用 **Run id**（`run.json` 的 `run_id`）；同一 Run 内换 Session 自动延续，新 Run 默认空工作集 |
+
+**为什么作用域是 Run**：用户 2026-12-12 的表里，「同一个 Run 切换 Session」是
+「按 Alpha 的交接决定延续」——如果作用域是 Session，这一条做不到。
+
+实测：
+    activate  --scope run_20261212-233952 → activated=true, scope=run_...
+    activated --scope run_20261212-233952 → 返回该目标 ✅
+    同一 Run 换 Session → run_id 不变、激活延续 ✅
