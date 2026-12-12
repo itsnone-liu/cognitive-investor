@@ -120,9 +120,19 @@ def test_injection_bounded_and_honest(goals: GoalStore) -> None:
 
 
 def test_injection_empty_is_allowed(goals: GoalStore) -> None:
+    """空是合法结论，不造假目标。
+
+    ⚠️ R1（2026-12-12）：注入改成**三段**——
+    根目标 / 长期有效的目标 / 当前激活的目标。
+    ⇒ 两处"空"要分别表达：
+    - 长期有效为空 ⇒ "没有长期有效的目标"
+    - 当前激活为空 ⇒ "本次没有特别关注的目标"
+    """
     out = goals.injection()
-    assert "无激活目标" in out["text"]        # 空是合法结论，不造假目标
+    assert "没有长期有效的目标" in out["text"]
+    assert "本次没有特别关注的目标" in out["text"]
     assert out["goals_shown"] == 0
+    assert out["activated_shown"] == 0
 
 
 def test_tasks_linked_to_goal(goals: GoalStore) -> None:

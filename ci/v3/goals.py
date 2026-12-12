@@ -32,7 +32,14 @@ CREATE TABLE IF NOT EXISTS goals(
   expected_cost TEXT, priority_rationale TEXT,
   evidence_basis TEXT, evidence_note TEXT,
   status TEXT NOT NULL DEFAULT 'proposed', revision INTEGER NOT NULL DEFAULT 1,
-  last_review_at TEXT, created_at TEXT NOT NULL, updated_at TEXT NOT NULL);
+  last_review_at TEXT,
+  -- 2026-12-12 (R1)：**存续状态**与**激活状态**分离。
+  --   status  = 存续（长期有效 / 暂未激活 / 退役）
+  --   下面两列 = 激活（当前认知活动在关注哪些）
+  --   ⚠️ 激活**不改变** status：active 且已激活 ⇒ 长期有效+当前激活；
+  --      active 但未激活 ⇒ 长期有效+暂未激活。
+  last_activated_at TEXT, activation_count INTEGER NOT NULL DEFAULT 0,
+  created_at TEXT NOT NULL, updated_at TEXT NOT NULL);
 CREATE INDEX IF NOT EXISTS idx_goals_status ON goals(status);
 
 CREATE TABLE IF NOT EXISTS goal_events(
@@ -49,8 +56,8 @@ CREATE INDEX IF NOT EXISTS idx_tasks_status ON tasks(status);
 """
 
 STATUSES = ("proposed", "active", "blocked", "suspended", "achieved", "retired")
-ACTIONS = ("propose", "activate", "suspend", "block", "resume", "achieve", "retire",
-           "decompose", "merge", "review", "revise", "reparent")
+ACTIONS = ("propose", "activate", "deactivate", "suspend", "block", "resume",
+           "achieve", "retire", "decompose", "merge", "review", "revise", "reparent")
 
 # ── 目标依据的四种来源（2026-12-11 审阅后放开）────────────────────────
 #
@@ -363,6 +370,66 @@ class GoalStore:
         args.append(limit)
         return [self._as_dict(r) for r in self._conn.execute(sql, args)]
 
+    # ---------------- 激活（R1：存续 vs 激活） ----------------
+
+    def activate(self, goal_id: str, *, reason: str = "") -> dict:
+        """把目标放进**当前工作集**（激活）。
+
+        ## 关键语义（R1，用户 2026-12-12）
+
+        激活**不改变** `status`。
+        - `status=active` 且已激活 ⇒ 「长期有效 + 当前激活」
+        - `status=active` 但未激活 ⇒ 「长期有效 + 暂未激活」
+        - `status=proposed/blocked/suspended` ⇒ 激活它表示
+          「这次要看它」，但它**仍未**成为长期有效的目标。
+
+        ⇒ 这样"哪些目标值得长期追求"（存续）与
+        "这次认知活动关注哪些"（激活）是**两件事**，
+        模型可以独立地表达与调整它们。
+
+        ⚠️ 激活**不是**"设置状态"——那会把"这次要看"误记成"长期有效"。
+        """
+        row = self._conn.execute(
+            "SELECT id, status FROM goals WHERE id=?", (goal_id,)).fetchone()
+        if row is None:
+            raise GoalError(f"目标不存在: {goal_id}")
+        if row["status"] == "retired":
+            raise GoalError(
+                f"{goal_id} 已退役，不能激活（退役的目标不该回到工作集）")
+        now = _now()
+        self._conn.execute(
+            "UPDATE goals SET last_activated_at=?, activation_count=activation_count+1, "
+            "updated_at=? WHERE id=?", (now, now, goal_id))
+        self._conn.commit()
+        self._log(goal_id, "activate", reason=reason)
+        return {"goal_id": goal_id, "activated": True,
+                "status": row["status"], "at": now}
+
+    def deactivate(self, goal_id: str, *, reason: str = "") -> dict:
+        """把目标移出当前工作集（**不改变存续状态**）。"""
+        row = self._conn.execute(
+            "SELECT id, status FROM goals WHERE id=?", (goal_id,)).fetchone()
+        if row is None:
+            raise GoalError(f"目标不存在: {goal_id}")
+        self._conn.execute(
+            "UPDATE goals SET last_activated_at=NULL, updated_at=? WHERE id=?",
+            (_now(), goal_id))
+        self._conn.commit()
+        self._log(goal_id, "deactivate", reason=reason)
+        return {"goal_id": goal_id, "activated": False,
+                "status": row["status"]}
+
+    def activated(self, limit: int = 20) -> list[dict]:
+        """当前工作集：最近被激活过、且**还没被取消激活**的目标。
+
+        ⚠️ "还没被取消激活"用 `last_activated_at IS NOT NULL` 表达
+        （取消激活 = 把它置回 NULL）⇒ 不需要额外的状态机。
+        """
+        rows = self._conn.execute(
+            "SELECT * FROM goals WHERE last_activated_at IS NOT NULL "
+            "ORDER BY last_activated_at DESC LIMIT ?", (limit,)).fetchall()
+        return [self._as_dict(r) for r in rows]
+
     def children(self, goal_id: str) -> list[dict]:
         out = []
         for g in self.goals(status=None, limit=500):
@@ -453,15 +520,30 @@ class GoalStore:
             root_lines.append(f"- 账户：{self._root['account']}（模拟）")
         root_text = "\n".join(root_lines)
 
-        branch_lines = ["## 当前目标分支（你自己提出并维护的）"]
+        # ── R1（2026-12-12）：**存续状态**与**激活状态**分离 ──────────
+        #
+        # ⚠️ 之前这里只有两段（根目标 + "当前目标分支"），而分支 = 全部
+        #    `status=active` 的目标 ⇒ **"长期值得推进"被当成了"这次要处理"**。
+        #
+        # ⇒ 现在三段：
+        #   ① 根目标            —— 永远可见（权威，用户设定）
+        #   ② 长期有效的目标     —— status=active（值得追求，但这次未必处理）
+        #   ③ 当前激活的目标     —— 工作集（这次认知活动在关注）
+        #
+        # ⚠️ 三段分开，模型才能区分"这是长期的事"和"这是这次的事"。
+        # ⚠️ ③ 为空是**正常状态**：不代表没有长期目标，只代表这次没选。
         active = self.goals(status="active")
         active_ids = {g["id"] for g in active}
         # 先按"有父在活跃集合中"排（自上而下），保证注入的是主干而不是散点
         roots_first = sorted(active, key=lambda g: (
             0 if not [p for p in (g["parent_ids"] or []) if p in active_ids] else 1,
             g["updated_at"] or ""))
-        used = estimate_tokens(root_text) + estimate_tokens("\n".join(branch_lines))
+        used = estimate_tokens(root_text)
         shown = 0
+        shown_ids: list[str] = []
+
+        # ② 长期有效
+        standing_lines = ["## 长期有效的目标（值得推进，但这次未必处理）"]
         for g in roots_first:
             indent = "  " * len([p for p in (g["parent_ids"] or []) if p in active_ids])
             block = (f"{indent}- [{g['id']}] {g['title']}｜为什么：{_clip(g['why_contributes'], 60)}"
@@ -469,22 +551,49 @@ class GoalStore:
             cost = estimate_tokens(block)
             if used + cost > budget or shown >= max_goals:
                 break
-            branch_lines.append(block)
+            standing_lines.append(block)
             used += cost
             shown += 1
-        if shown == 0:
-            branch_lines.append("- （当前无激活目标；这恰恰是重新思考方向的时候——"
-                                "根目标始终在上面。可以从根目标出发提出新方向，"
-                                "也可以判断现在没有值得做的事）")
-        branch_text = "\n".join(branch_lines)
+            shown_ids.append(g["id"])
+        if not shown:
+            standing_lines.append("- （当前没有长期有效的目标；根目标始终在上面——"
+                                  "这恰恰是重新思考方向的时候："
+                                  "可以从根目标出发提出新方向，"
+                                  "也可以判断现在没有值得做的事）")
+        standing_text = "\n".join(standing_lines)
+
+        # ③ 当前激活（工作集）
+        act = self.activated(limit=max_goals)
+        act_lines = ["## 当前激活（这次认知活动在关注）"]
+        act_shown = 0
+        for g in act:
+            block = (f"- [{g['id']}] {g['title']}｜为什么：{_clip(g['why_contributes'], 60)}"
+                     f"｜退条件：{_clip(g['falsifier_or_retire'], 40)}")
+            cost = estimate_tokens(block)
+            if used + cost > budget or act_shown >= max_goals:
+                break
+            act_lines.append(block)
+            used += cost
+            act_shown += 1
+        if act_shown == 0:
+            act_lines.append("- （本次没有特别关注的目标；这不是缺陷——"
+                             "可以推进上面的长期目标，也可以直接探索新方向，"
+                             "或者判断现在没有值得做的事）")
+        activated_text = "\n".join(act_lines)
+
+        branch_text = f"{standing_text}\n\n{activated_text}"
         text = f"{root_text}\n\n{branch_text}"
         return {
             "text": text,
             "root_text": root_text,
             "branch_text": branch_text,
+            "standing_text": standing_text,
+            "activated_text": activated_text,
+            "activated_ids": [g["id"] for g in act[:act_shown]],
             "used_tokens": estimate_tokens(text),
             "budget_tokens": budget,
             "goals_shown": shown,
+            "activated_shown": act_shown,
             "state_version": self.state_version(),
         }
 
@@ -521,6 +630,14 @@ class GoalStore:
 
 
     def _migrate_columns(self) -> None:
+        """给老库补列（R1 的激活字段）。"""
+        cols = {r["name"] for r in self._conn.execute("PRAGMA table_info(goals)")}
+        if "last_activated_at" not in cols:
+            self._conn.execute("ALTER TABLE goals ADD COLUMN last_activated_at TEXT")
+        if "activation_count" not in cols:
+            self._conn.execute(
+                "ALTER TABLE goals ADD COLUMN activation_count INTEGER NOT NULL DEFAULT 0")
+        self._conn.commit()
         """给已有的 goals 表补上后加的列。
 
         ## 为什么需要

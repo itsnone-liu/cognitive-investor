@@ -49,12 +49,18 @@ def _propose(gs: GoalStore, title: str = "T", *, activate: bool = True,
 # ── 1. 根目标与动态分支分开 ────────────────────────────────────────
 
 def test_injection_separates_root_and_branch(goals: GoalStore) -> None:
-    """injection 分开返回根目标与动态分支。"""
+    """injection 分开返回根目标与动态分支。
+
+    ⚠️ R1（2026-12-12）：动态分支进一步分成两段——
+    「长期有效的目标」（status=active）与「当前激活的目标」（工作集）。
+    ⇒ 存续与激活是**两件事**，模型能分别表达。
+    """
     _propose(goals, "方向一")
     out = goals.injection()
     assert out["root_text"].startswith("## 根目标：")
-    assert "当前目标分支" not in out["root_text"], "根目标部分不该混进动态分支"
-    assert "当前目标分支" in out["branch_text"]
+    assert "长期有效的目标" not in out["root_text"], "根目标部分不该混进动态分支"
+    assert "长期有效的目标" in out["branch_text"]
+    assert "当前激活" in out["branch_text"]
     assert "方向一" in out["branch_text"]
     # 合并后的 text 仍然包含两者（给只读 text 的旧调用方用）
     assert "根目标" in out["text"] and "方向一" in out["text"]

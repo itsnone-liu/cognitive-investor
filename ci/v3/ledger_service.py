@@ -67,6 +67,10 @@ def _db_env(**vars_: str):
 _GOAL_SUBCOMMANDS = frozenset({
     "list", "get", "search", "propose", "revise",
     "set_status", "events", "injection", "reparent", "merge",
+    # R1（2026-12-12）：**激活**是对 Alpha 开放的操作——
+    #   激活**不改变**存续状态，只改"当前工作集"，
+    #   ⇒ 属于 Alpha 该能自己表达的事（哪些目标这次要处理）。
+    "activate", "deactivate", "activated",
 })
 #: 预算侧对 **Alpha 身份**开放的子命令：**只读**。
 #:

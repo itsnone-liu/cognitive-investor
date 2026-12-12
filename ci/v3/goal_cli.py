@@ -395,6 +395,80 @@ def _parse_revise(argv: list[str]) -> dict[str, Any]:
     return params
 
 
+def _parse_activate(argv: list[str]) -> dict[str, Any]:
+    """解析 activate / deactivate 子命令参数。"""
+    params: dict[str, Any] = {}
+    i = 0
+    while i < len(argv):
+        if argv[i] == "--id" and i + 1 < len(argv):
+            params["id"] = argv[i + 1]; i += 2
+        elif argv[i] == "--reason" and i + 1 < len(argv):
+            params["reason"] = argv[i + 1]; i += 2
+        else:
+            i += 1
+    return params
+
+
+def _parse_activated(argv: list[str]) -> dict[str, Any]:
+    """解析 activated 子命令参数（当前工作集）。"""
+    params: dict[str, Any] = {}
+    i = 0
+    while i < len(argv):
+        if argv[i] == "--limit" and i + 1 < len(argv):
+            params["limit"] = argv[i + 1]; i += 2
+        else:
+            i += 1
+    return params
+
+
+def _cmd_activate(params: dict[str, Any]) -> int:
+    """把目标放进**当前工作集**（激活）。
+
+    ⚠️ 激活**不改变**存续状态（`status`）。
+    「长期有效」与「当前激活」是两件事（R1，用户 2026-12-12）。
+    """
+    goal_id = params.get("id")
+    if not goal_id:
+        return _fail("缺少必需参数 --id")
+    store = _build_store(strict_root=params.get("strict_root", False),
+                         require_explicit_db=True)
+    if not store.goal(goal_id):
+        return _fail(f"目标不存在: {goal_id}")
+    out = store.activate(goal_id, reason=params.get("reason", ""))
+    _ok(out)
+    return 0
+
+
+def _cmd_deactivate(params: dict[str, Any]) -> int:
+    """把目标移出当前工作集（**不改变存续状态**）。"""
+    goal_id = params.get("id")
+    if not goal_id:
+        return _fail("缺少必需参数 --id")
+    store = _build_store(strict_root=params.get("strict_root", False),
+                         require_explicit_db=True)
+    if not store.goal(goal_id):
+        return _fail(f"目标不存在: {goal_id}")
+    out = store.deactivate(goal_id, reason=params.get("reason", ""))
+    _ok(out)
+    return 0
+
+
+def _cmd_activated(params: dict[str, Any]) -> int:
+    """列出当前工作集（本次认知活动在关注的目标）。"""
+    store = _build_store(strict_root=params.get("strict_root", False),
+                         require_explicit_db=True)
+    limit = int(params.get("limit") or 20)
+    rows = store.activated(limit=limit)
+    _ok({"activated": [{"id": g["id"], "title": g["title"],
+                        "status": g["status"],
+                        "why_contributes": g.get("why_contributes", ""),
+                        "falsifier_or_retire": g.get("falsifier_or_retire", ""),
+                        "last_activated_at": g.get("last_activated_at")}
+                       for g in rows],
+         "count": len(rows)})
+    return 0
+
+
 def _parse_set_status(argv: list[str]) -> dict[str, Any]:
     """解析 set_status 子命令参数。"""
     params: dict[str, Any] = {}
@@ -723,6 +797,9 @@ _SUBCOMMANDS: dict[str, tuple] = {
     "propose":   (_parse_propose,   _cmd_propose),
     "revise":    (_parse_revise,    _cmd_revise),
     "set_status":(_parse_set_status,_cmd_set_status),
+    "activate":  (_parse_activate,  _cmd_activate),
+    "deactivate":(_parse_activate,  _cmd_deactivate),
+    "activated": (_parse_activated, _cmd_activated),
     "events":    (_parse_events,    _cmd_events),
     "injection": (_parse_injection, _cmd_injection),
     "reparent":  (_parse_reparent,  _cmd_reparent),
@@ -754,12 +831,12 @@ def main(argv: list[str] | None = None) -> int:
 
     if not argv:
         return _fail("缺少子命令。可用：list / get / search / propose / revise / "
-                     "set_status / events / injection / reparent / merge")
+                     "set_status / activate / deactivate / activated / events / injection / reparent / merge")
 
     sub = argv[0]
     if sub not in _SUBCOMMANDS:
         return _fail(f"未知子命令: {sub}。可用：list / get / search / propose / revise / "
-                     f"set_status / events / injection / reparent / merge")
+                     f"set_status / activate / deactivate / activated / events / injection / reparent / merge")
 
     # ⚠️ R0.5：账本**服务模式**。
     #
