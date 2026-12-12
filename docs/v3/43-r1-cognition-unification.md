@@ -194,3 +194,75 @@ CI 是 **id + version 字段**（一条行一个版本）。
 ⚠️ 目标里原先引用的 3 个 `nd_*`（12 位）在**任何库里都不存在**
 （真实节点都是 13 位）⇒ 那是**历史悬空引用**，迁移无从映射。
 已记入 `docs/v3/44`，等目标侧决定怎么办。
+
+---
+
+## 8. R1 收尾（2026-12-12 下午，审阅后）
+
+### 8.1 三个"悬空"引用：其实在另一个库
+
+CI 有**两个**认知库，上一轮只迁了 V1 那个：
+
+| 库 | 表 | 行数 | 谁在用 |
+|---|---|---|---|
+| `ci-snapshot.db` | `cog_nodes` | 22 | V1 旧体系；`derived_from` 的来源 |
+| `cognition.db` | **`nodes`** | **45** | **V3 —— 目标引用指向的就是这批** |
+
+id 长度差异（12 位 vs 10 位）是**两代生成逻辑**的差异
+（`nd_{uuid4().hex[:12]}` vs `[:10]`），不是引用了已删除的认知。
+⇒ 已补迁 V3 的 45 节点 + 187 episodes + 7 关系 + 45 引用映射。
+
+### 8.2 引用校验切到系统 A（最后一个关键接口）
+
+- `ci/v3/ref_map.py`：`cognition_ref_map(legacy_id → store + node_id + revision)`
+- **node_id 与 legacy_id 相同** ⇒ 目标里已有的引用**不用改写**
+- 校验器改读系统 A 的 `cognition` 表（不再是 CI 的 `nodes`）
+
+实测：真实系统 A id → 接受；编造的 id → 拒绝（防幻觉仍有效）。
+
+### 8.3 迁移语义与召回污染
+
+按审阅意见调整：
+
+| CI 类型 | 映射 | 说明 |
+|---|---|---|
+| framework | framework | 同意 |
+| mechanism | methodology | 保留原 kind 作来源信息 |
+| method | procedure | 基本同意 |
+| observation | hypothesis | 保留原 kind，暂不改系统 A 分类体系 |
+| boundary | lesson | 暂保留 |
+| explanation | insight | 基本同意 |
+| problem | hypothesis | 与假设区分 |
+| evidence | env_fact + **candidate** | 支撑材料，不进正常召回 |
+
+关系名 `depends_on` / `refines` / `applies_to` **不映射**，原名进 note
+（依赖 ≠ 支持，细化 ≠ 替代）。
+
+**召回污染已修**：46 条迁入的证据从 `active` 降为 `candidate`；
+预测同理 ⇒ 迁入的研究材料不再挤占正常认知的召回位。
+
+### 8.4 目标激活：会话作用域
+
+新增 `goal_activation(goal_id, scope, at, reason)`：
+
+- 激活记录带 **scope**（DSH 侧传 session id）
+- 工作集按 scope 查 ⇒ **昨天的激活不泄漏到今天**
+- 注入次序反转：**当前激活优先占预算**，长期有效段用剩下的
+- `deactivate` 只影响本 scope（不会连带清掉别的会话的记录）
+
+实测：`activate sess-X` → `sess-X: ['gl_...']`、`sess-Y: []`。
+
+### 8.5 额度入配置（不再每天手工设）
+
+`v3.yaml` 加 `budget.pools`（用户维护的权威配置），
+每日建池从那里读 ⇒ 不用再手工 `set-limit`。
+
+### 8.6 R1 的四项达成
+
+| | 状态 | 证据 |
+|---|---|---|
+| ① 认知主体统一 | ✅ | cognition 443 / rel 37 / trail 1142 / ref_map 45 |
+| ① 引用稳定映射 | ✅ | 三个原悬空引用可解析 + 有映射 |
+| ② 存续/激活分离 + 作用域 | ✅ | session-A/B 隔离实测 |
+| ③ 开放探索（无程序化打分） | ✅ | 无探索比例/数量/分数驱动 |
+| ④ 系统 A 接入统一预算 | ✅ | 经网关记账进同一本账 |
