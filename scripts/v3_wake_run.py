@@ -124,6 +124,32 @@ def _load_root_goal(path: str) -> dict[str, Any] | None:
     return data if isinstance(data, dict) else None
 
 
+def _newest_session_id(dsh_home: str) -> str:
+    """DSH 自己铸的 Session id（`session-<uuid>`）——Runtime 事先不知道。
+
+    ⚠️ 只在**刚跑完一个回合**之后调用：那时候最新的 session 目录
+    就是这次用的那个。
+    """
+    if not dsh_home:
+        return ""
+    sess_dir = Path(dsh_home) / "sessions"
+    if not sess_dir.is_dir():
+        return ""
+    newest = ""
+    newest_mtime = -1.0
+    for p in sess_dir.rglob("session-*"):
+        if not p.is_dir():
+            continue
+        try:
+            mtime = p.stat().st_mtime
+        except OSError:
+            continue
+        if mtime > newest_mtime:
+            newest_mtime = mtime
+            newest = p.name
+    return newest
+
+
 def _budget_day(offset_hours: int) -> str:
     """账本日（本地日历日，与 budget-gate 的 dayOffsetHours 一致）。"""
     from datetime import datetime, timedelta, timezone
@@ -219,7 +245,11 @@ def main(argv: list[str] | None = None) -> int:
                          "留空则自动取 DSH_HOME 同级的 work 目录。")
     ap.add_argument("--timeout", type=int, default=3600)
     ap.add_argument("--activity-dir", default="",
-                    help="Alpha 的活动状态目录（next_wake.json / checkpoint.md / run.json）")
+                    help="Alpha 的活动状态目录（next_wake.json / checkpoint.md / run.json）"
+                         "⚠️ 默认取 **--dsh-home 同级的 work 目录**——"
+                         "那是 Alpha 自己的工作空间（用户 2026-12-12："
+                         "唤醒意图放在 Alpha 自己的工作空间，不经权威账本服务）。"
+                         "⚠️ 绝不能落到**生产身份**的家目录里。")
     ap.add_argument("--ignore-wake-intent", action="store_true",
                     help="忽略 Alpha 的唤醒意图（调试/保底用）")
     ap.add_argument("--fallback-minutes", type=int, default=0,
@@ -230,6 +260,12 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--no-reap", action="store_true",
                     help="不回收陈旧 held 预留（默认每次唤醒前回收）")
     args = ap.parse_args(argv)
+    # ⚠️ **默认从 --dsh-home 推导**（Alpha 的 DSH_HOME 同级 work/）——
+    #    否则会落到**生产身份**的家目录（2026-12-12 实测踩到）。
+    if not args.activity_dir:
+        _home = args.dsh_home or os.environ.get("DSH_HOME") or ""
+        args.activity_dir = (str(Path(_home).parent / "work") if _home
+                             else str(Path.home() / ".dsh-v3" / "activity"))
 
     goals_db, budget_db, lock_path = _default_db()
     goals_db = Path(args.goals_db or goals_db)
@@ -420,10 +456,15 @@ def main(argv: list[str] | None = None) -> int:
         _st2 = _AS2(args.activity_dir)
         _prev = _st2.load_run()
         _run_id = (_prev.run_id if _prev else "") or ("run_" + datetime.now().strftime("%Y%m%d-%H%M%S"))
+        # ⚠️ **Session id 要从 DSH 实际生成的会话里取**——
+        #    我们没传 --session-id 时是 DSH 自己铸的（session-<uuid>），
+        #    Runtime 事先不知道。
+        _sid = session_id or _newest_session_id(args.dsh_home)
         _st2.save_run(_RS(
             run_id=_run_id,
             status="active",
-            session_id=session_id,
+            session_id=_sid,
+            started_at=(_prev.started_at if _prev else ""),
             last_wake_at=datetime.now().isoformat(timespec="seconds"),
             continuation=continuation,
         ))
