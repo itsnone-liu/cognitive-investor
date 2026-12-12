@@ -266,3 +266,64 @@ id 长度差异（12 位 vs 10 位）是**两代生成逻辑**的差异
 | ② 存续/激活分离 + 作用域 | ✅ | session-A/B 隔离实测 |
 | ③ 开放探索（无程序化打分） | ✅ | 无探索比例/数量/分数驱动 |
 | ④ 系统 A 接入统一预算 | ✅ | 经网关记账进同一本账 |
+
+---
+
+## 9. R2 实施（2026-12-12 晚）
+
+### 9.1 归属：什么归 Alpha，什么归 Runtime
+
+| 状态 | 控制主体 | 实现 |
+|---|---|---|
+| 根目标、交易规则 | 用户 | v3.yaml / trading-policy.yaml |
+| 资源额度、权限范围 | 用户 | 账本 + ACL |
+| 派生目标体系 | Alpha | goal store（经服务） |
+| **下一次活动时间及条件** | **Alpha** | `D:\dsh\alpha\work\next_wake.json` |
+| **工作状态、交接内容** | **Alpha** | `D:\dsh\alpha\work\checkpoint.md` |
+| 实际启动进程、运行锁、资源检查 | Runtime | wake_run.py / WakeGate |
+
+⇒ 唤醒意图**不经账本服务**（它不是权威状态）。
+
+### 9.2 Alpha 的活动工具
+
+    activity_sleep      安排下一次醒来（绝对时间 / 相对延迟 / 理由 / 接续方式）
+    activity_wake_now   取消休眠，立刻继续
+    activity_status     看当前 Run 与唤醒意图
+    activity_handoff    保存交接（未完成工作/未解决问题/已排除路径）
+
+### 9.3 Runtime 的决策（只执行，不审批）
+
+    ① 有到期的唤醒意图 ⇒ 启动（**不审批**它的时间与理由）
+    ② 意图没到期       ⇒ **不启动**（别打扰 Alpha 安排的休眠）
+    ③ 没有意图         ⇒ 照常（fallback_minutes 是保底**间隔**，不是"要不要起"）
+
+### 9.4 实证：Alpha 自主休眠（2026-12-12 21:22）
+
+Alpha 在一轮真实回合后自己决定长时间休眠，理由充分：
+
+> 影子账本要跑 250 天，唯一的决策点在 2.5 天后，理性行为是低频维护
+
+它写下：
+
+    {
+      "wake_at": "2026-12-14T19:45:00",
+      "reason": "周一 12-14 收盘后更新影子账本（shadow_exposure --prior --check --status --write）。周六已干跑验证管线健康且幂等，在此之前没有新交易日数据可处理。",
+      "continuation": "new_session"
+    }
+
+并写了详细交接（命令顺序、"**先别 --force**"的警告、runbook 引用、下个决策点）。
+
+Runtime 随后如实执行：
+
+    {"woke": false, "reason": "alpha_asked_to_wait",
+     "detail": {"reason": "wake_intent_not_due", "wake_at": "2026-12-14T19:45:00"}}
+
+### 9.5 接续方式
+
+    continue / new_session / end
+
+- **continue**：接着用同一个 Session
+- **new_session**：换一个 Session（交接信息从 checkpoint.md 取），**Run 不变**
+- **end**：结束本次活动
+
+⇒ `run_id` 跨 Session 不变；`session_id` 每个 Session 换一个。
