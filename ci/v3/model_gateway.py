@@ -523,6 +523,15 @@ class _Server(ThreadingHTTPServer):
             except Exception:                   # noqa: BLE001
                 pass
             return
+        # ⚠️ 诊断：SSE 必须是**完整**的（有 data: 事件 + [DONE]）。
+        #    截断的上游流会让客户端报 "malformed server-sent event JSON"，
+        #    而网关这边看不出区别 ⇒ 记下来。
+        if os.environ.get("CI_GATEWAY_DEBUG"):
+            tail = collected[-80:].decode("utf-8", "replace")
+            has_done = b"data: [DONE]" in collected
+            n_events = collected.count(b"\ndata:")
+            print(f"[model-gateway] stream: {len(collected)}B events={n_events} "
+                  f"done={has_done} tail={tail!r}", flush=True)
         self._settle(res, upstream, str(payload.get("model") or ""), day,
                      raw=collected)
 
