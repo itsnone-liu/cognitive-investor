@@ -127,3 +127,14 @@ def test_no_intent_no_fallback_does_not_start(tmp_path) -> None:
     assert d["start"] is False
     assert d["reason"] == "no_intent_no_fallback"
 
+
+def test_cli_sleep_and_status(tmp_path, monkeypatch) -> None:
+    monkeypatch.setenv("CI_ACTIVITY_DIR", str(tmp_path))
+    from ci.v3.activity_cli import main
+    rc = main(["sleep", "--delay-seconds", "60", "--reason", "等数据"])
+    assert rc == 0
+    assert (tmp_path / "next_wake.json").exists()
+    store = ActivityStore(tmp_path)
+    assert store.load_wake() is not None
+    assert store.load_wake().reason == "等数据"
+
