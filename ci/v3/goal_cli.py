@@ -434,6 +434,20 @@ def _parse_revise(argv: list[str]) -> dict[str, Any]:
     return params
 
 
+def _resolve_scope(params: dict[str, Any]) -> str:
+    """激活作用域（= 当前认知活动）。
+
+    ⚠️ 2026-12-12（R1，用户指出）：激活**不该跨会话泄漏**——
+    今天激活了目标 A、没取消激活，明天的会话不该还把 A 当"当前激活"。
+    长期运行后会积累出一堆"激活中"的目标，又回到最初要解决的问题。
+
+    ⇒ 激活记录带 **scope**（DSH 侧传 session id），工作集按 scope 查。
+    缺 scope 时退回 "default"（单机单会话的退化情形）。
+    """
+    val = params.get("scope")
+    return str(val) if val else "default"
+
+
 def _parse_activate(argv: list[str]) -> dict[str, Any]:
     """解析 activate / deactivate 子命令参数。"""
     params: dict[str, Any] = {}
@@ -443,6 +457,8 @@ def _parse_activate(argv: list[str]) -> dict[str, Any]:
             params["id"] = argv[i + 1]; i += 2
         elif argv[i] == "--reason" and i + 1 < len(argv):
             params["reason"] = argv[i + 1]; i += 2
+        elif argv[i] == "--scope" and i + 1 < len(argv):
+            params["scope"] = argv[i + 1]; i += 2
         else:
             i += 1
     return params
@@ -455,6 +471,8 @@ def _parse_activated(argv: list[str]) -> dict[str, Any]:
     while i < len(argv):
         if argv[i] == "--limit" and i + 1 < len(argv):
             params["limit"] = argv[i + 1]; i += 2
+        elif argv[i] == "--scope" and i + 1 < len(argv):
+            params["scope"] = argv[i + 1]; i += 2
         else:
             i += 1
     return params
@@ -473,7 +491,8 @@ def _cmd_activate(params: dict[str, Any]) -> int:
                          require_explicit_db=True)
     if not store.goal(goal_id):
         return _fail(f"目标不存在: {goal_id}")
-    out = store.activate(goal_id, reason=params.get("reason", ""))
+    out = store.activate(goal_id, reason=params.get("reason", ""),
+                         scope=_resolve_scope(params))
     _ok(out)
     return 0
 
@@ -487,7 +506,8 @@ def _cmd_deactivate(params: dict[str, Any]) -> int:
                          require_explicit_db=True)
     if not store.goal(goal_id):
         return _fail(f"目标不存在: {goal_id}")
-    out = store.deactivate(goal_id, reason=params.get("reason", ""))
+    out = store.deactivate(goal_id, reason=params.get("reason", ""),
+                           scope=_resolve_scope(params))
     _ok(out)
     return 0
 
@@ -497,7 +517,7 @@ def _cmd_activated(params: dict[str, Any]) -> int:
     store = _build_store(strict_root=params.get("strict_root", False),
                          require_explicit_db=True)
     limit = int(params.get("limit") or 20)
-    rows = store.activated(limit=limit)
+    rows = store.activated(limit=limit, scope=_resolve_scope(params))
     _ok({"activated": [{"id": g["id"], "title": g["title"],
                         "status": g["status"],
                         "why_contributes": g.get("why_contributes", ""),
@@ -547,6 +567,8 @@ def _parse_injection(argv: list[str]) -> dict[str, Any]:
             params["budget_tokens"] = int(argv[i + 1]); i += 2
         elif argv[i] == "--max-goals" and i + 1 < len(argv):
             params["max_goals"] = int(argv[i + 1]); i += 2
+        elif argv[i] == "--scope" and i + 1 < len(argv):
+            params["scope"] = argv[i + 1]; i += 2
         else:
             i += 1
     return params
@@ -822,7 +844,8 @@ def _cmd_injection(params: dict[str, Any]) -> int:
     budget_tokens = params.get("budget_tokens", 1500)
     max_goals = params.get("max_goals", 6)
     store = _build_store(strict_root=params.get("strict_root", False))
-    result = store.injection(budget_tokens=budget_tokens, max_goals=max_goals)
+    result = store.injection(budget_tokens=budget_tokens, max_goals=max_goals,
+                             scope=_resolve_scope(params))
     _ok(result)
     return 0
 

@@ -47,6 +47,21 @@ CREATE TABLE IF NOT EXISTS goal_events(
   cognition_refs TEXT, evidence_refs TEXT, at TEXT NOT NULL);
 CREATE INDEX IF NOT EXISTS idx_events_goal ON goal_events(goal_id, at);
 
+-- 2026-12-12（R1）：激活是**认知活动的临时属性**（用户指出的会话作用域问题）。
+--
+-- ⚠️ 原来的做法：`last_activated_at IS NOT NULL` ⇒ 激活**全局持久**，
+--    今天激活的目标明天还是"当前激活" ⇒ 长期运行会累积出一堆僵尸激活，
+--    正好回到最初要解决的问题。
+--
+-- ⇒ 激活按**会话/轮次**记：谁激活的、哪一轮、什么时候。
+--    新的一轮开始时，上一轮的激活**自然不在这一轮的工作集里**
+--    （但目标本身仍然长期有效，只是不在这一轮的关注范围）。
+CREATE TABLE IF NOT EXISTS goal_activation(
+  goal_id TEXT NOT NULL, scope TEXT NOT NULL,
+  at TEXT NOT NULL, reason TEXT,
+  PRIMARY KEY(goal_id, scope));
+CREATE INDEX IF NOT EXISTS idx_activation_scope ON goal_activation(scope, at DESC);
+
 CREATE TABLE IF NOT EXISTS tasks(
   id TEXT PRIMARY KEY, goal_id TEXT, objective TEXT NOT NULL, constraints TEXT,
   budget_tokens INTEGER, expected_artifact TEXT, checkpoint TEXT,
@@ -372,7 +387,7 @@ class GoalStore:
 
     # ---------------- 激活（R1：存续 vs 激活） ----------------
 
-    def activate(self, goal_id: str, *, reason: str = "") -> dict:
+    def activate(self, goal_id: str, *, reason: str = "", scope: str = "") -> dict:
         """把目标放进**当前工作集**（激活）。
 
         ## 关键语义（R1，用户 2026-12-12）
@@ -400,12 +415,18 @@ class GoalStore:
         self._conn.execute(
             "UPDATE goals SET last_activated_at=?, activation_count=activation_count+1, "
             "updated_at=? WHERE id=?", (now, now, goal_id))
+        # ⚠️ 激活是**认知活动的临时属性**（2026-12-12 用户指出）：
+        #    昨天激活了 A、没取消，今天的会话不该还把 A 当"当前激活"。
+        #    ⇒ 激活记录带 **scope**（会话/回合），工作集按 scope 查。
+        self._conn.execute(
+            "INSERT OR REPLACE INTO goal_activation(goal_id,scope,at,reason) VALUES(?,?,?,?)",
+            (goal_id, scope or "default", now, reason[:300]))
         self._conn.commit()
         self._log(goal_id, "activate", reason=reason)
         return {"goal_id": goal_id, "activated": True,
-                "status": row["status"], "at": now}
+                "status": row["status"], "at": now, "scope": scope or "default"}
 
-    def deactivate(self, goal_id: str, *, reason: str = "") -> dict:
+    def deactivate(self, goal_id: str, *, reason: str = "", scope: str = "") -> dict:
         """把目标移出当前工作集（**不改变存续状态**）。"""
         row = self._conn.execute(
             "SELECT id, status FROM goals WHERE id=?", (goal_id,)).fetchone()
@@ -414,20 +435,24 @@ class GoalStore:
         self._conn.execute(
             "UPDATE goals SET last_activated_at=NULL, updated_at=? WHERE id=?",
             (_now(), goal_id))
+        self._conn.execute(
+            "DELETE FROM goal_activation WHERE goal_id=? AND scope=?",
+            (goal_id, scope or "default"))
         self._conn.commit()
         self._log(goal_id, "deactivate", reason=reason)
         return {"goal_id": goal_id, "activated": False,
-                "status": row["status"]}
+                "status": row["status"], "scope": scope or "default"}
 
-    def activated(self, limit: int = 20) -> list[dict]:
+    def activated(self, limit: int = 20, *, scope: str = "") -> list[dict]:
         """当前工作集：最近被激活过、且**还没被取消激活**的目标。
 
         ⚠️ "还没被取消激活"用 `last_activated_at IS NOT NULL` 表达
         （取消激活 = 把它置回 NULL）⇒ 不需要额外的状态机。
         """
         rows = self._conn.execute(
-            "SELECT * FROM goals WHERE last_activated_at IS NOT NULL "
-            "ORDER BY last_activated_at DESC LIMIT ?", (limit,)).fetchall()
+            "SELECT g.* FROM goals g JOIN goal_activation a ON a.goal_id = g.id "
+            "WHERE a.scope=? ORDER BY a.at DESC LIMIT ?", (scope or "default", limit)
+        ).fetchall()
         return [self._as_dict(r) for r in rows]
 
     def children(self, goal_id: str) -> list[dict]:
@@ -492,7 +517,8 @@ class GoalStore:
         return [dict(r) for r in self._conn.execute(sql, args)]
 
     # ---------------- 注入 ----------------
-    def injection(self, *, budget_tokens: int = 1500, max_goals: int = 6) -> dict:
+    def injection(self, *, budget_tokens: int = 1500, max_goals: int = 6,
+                 scope: str = "") -> dict:
         """把根目标 + 当前激活分支压进上下文（默认 ≤1.5k token）。
 
         没有激活目标时**就是只有根目标**——空不是缺陷，"今天没有值得推进的目标"
@@ -542,7 +568,31 @@ class GoalStore:
         shown = 0
         shown_ids: list[str] = []
 
-        # ② 长期有效
+        # ② 当前激活（工作集）——⚠️ **优先占预算**（2026-12-12 用户指出）
+        #    原来先注入"长期有效"，长期目标一多就把预算占满，
+        #    **当前激活的目标反而进不去**（次序颠倒）。
+        #    ⇒ 现在：先给激活段留预算，长期有效段用剩下的。
+        act = self.activated(limit=max_goals, scope=scope)
+        act_lines = ["## 当前激活（这次认知活动在关注）"]
+        act_shown = 0
+        act_used = 0
+        for g in act:
+            block = (f"- [{g['id']}] {g['title']}｜为什么：{_clip(g['why_contributes'], 60)}"
+                     f"｜退条件：{_clip(g['falsifier_or_retire'], 40)}")
+            cost = estimate_tokens(block)
+            if used + cost > budget or act_shown >= max_goals:
+                break
+            act_lines.append(block)
+            used += cost
+            act_used += cost
+            act_shown += 1
+        if act_shown == 0:
+            act_lines.append("- （本次没有特别关注的目标；这不是缺陷——"
+                             "可以推进下面的长期目标，也可以直接探索新方向，"
+                             "或者判断现在没有值得做的事）")
+        activated_text = "\n".join(act_lines)
+
+        # ③ 长期有效（用激活段剩下的预算）
         standing_lines = ["## 长期有效的目标（值得推进，但这次未必处理）"]
         for g in roots_first:
             indent = "  " * len([p for p in (g["parent_ids"] or []) if p in active_ids])
@@ -561,25 +611,6 @@ class GoalStore:
                                   "可以从根目标出发提出新方向，"
                                   "也可以判断现在没有值得做的事）")
         standing_text = "\n".join(standing_lines)
-
-        # ③ 当前激活（工作集）
-        act = self.activated(limit=max_goals)
-        act_lines = ["## 当前激活（这次认知活动在关注）"]
-        act_shown = 0
-        for g in act:
-            block = (f"- [{g['id']}] {g['title']}｜为什么：{_clip(g['why_contributes'], 60)}"
-                     f"｜退条件：{_clip(g['falsifier_or_retire'], 40)}")
-            cost = estimate_tokens(block)
-            if used + cost > budget or act_shown >= max_goals:
-                break
-            act_lines.append(block)
-            used += cost
-            act_shown += 1
-        if act_shown == 0:
-            act_lines.append("- （本次没有特别关注的目标；这不是缺陷——"
-                             "可以推进上面的长期目标，也可以直接探索新方向，"
-                             "或者判断现在没有值得做的事）")
-        activated_text = "\n".join(act_lines)
 
         branch_text = f"{standing_text}\n\n{activated_text}"
         text = f"{root_text}\n\n{branch_text}"
