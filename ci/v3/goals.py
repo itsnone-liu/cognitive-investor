@@ -455,10 +455,22 @@ class GoalStore:
                 "status": row["status"], "scope": scope or "default"}
 
     def activated(self, limit: int = 20, *, scope: str = "") -> list[dict]:
-        """当前工作集：最近被激活过、且**还没被取消激活**的目标。
+        """当前工作集：这个 scope 下**还没被取消激活**的目标。
 
-        ⚠️ "还没被取消激活"用 `last_activated_at IS NOT NULL` 表达
-        （取消激活 = 把它置回 NULL）⇒ 不需要额外的状态机。
+        ## scope 是 **Run**，不是 Session（R2-1 的修正）
+
+        用户 2026-12-12 的表：
+        | 情况 | 激活状态处理 |
+        |---|---|
+        | 继续当前 Session | 保留 |
+        | **同一个 Run 切换 Session** | 按 Alpha 的交接决定延续 |
+        | Run 暂时休眠 | 保存，恢复时按需重新激活 |
+        | Run 完成 | 释放 |
+        | **开启独立的新 Run** | 默认空工作集 |
+
+        ⇒ scope 必须是 **Run 身份**：Run 内换 Session 激活跟着走
+        （Alpha 说"延续"就在交接里说），换 Run 则是新 scope ⇒ 空工作集。
+        ⚠️ Session 级视图由调用方按需过滤，不另设一套状态机。
         """
         rows = self._conn.execute(
             "SELECT g.* FROM goals g JOIN goal_activation a ON a.goal_id = g.id "
