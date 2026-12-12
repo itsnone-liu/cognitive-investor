@@ -306,6 +306,21 @@ def main(argv: list[str] | None = None) -> int:
             print(json.dumps({"wake_intent_error": str(exc)},
                              ensure_ascii=False), file=sys.stderr)
 
+    # ── 0.6 Run / Session 身份 ────────────────────────────
+    # ⚠️ **Run ≠ Session**（用户 2026-12-12）：
+    #    > Run 是一个相对完整的自主活动过程；Session 是其中的临时认知空间。
+    #    > 一个 Run 可以跨越多个 Session，也可以中途休眠。
+    # ⇒ 这里维护 run.json（Run 身份 + 当前 Session），
+    #    下一�� Session 由 Alpha 的意图（continuation）决定。
+    run_state = None
+    try:
+        from ci.v3.activity import ActivityStore, RunState
+        _store = ActivityStore(args.activity_dir)
+        run_state = _store.load_run()
+    except Exception as exc:                    # noqa: BLE001
+        print(json.dumps({"run_state_error": str(exc)},
+                         ensure_ascii=False), file=sys.stderr)
+
     gate = WakeGate(
         goals_db=goals_db, budget_db=budget_db, lock_path=lock_path,
         root_goal=_load_root_goal(args.root_goal_file),
@@ -350,7 +365,28 @@ def main(argv: list[str] | None = None) -> int:
         return 3
 
     dsh_bin = args.dsh_bin or "dsh"
-    cmd = [dsh_bin, "--profile", args.profile, WAKE_PROMPT]
+    cmd = [dsh_bin, "--profile", args.profile]
+    # ── Session 归属：继续当前 Session，还是开新的？────────────
+    # ⚠️ 由 **Alpha 的唤醒意图**（continuation）决定，不是程序定的：
+    #    "continue" → 接着上次的上下文（同一个 Session）
+    #    "new_session" / "end" → 开新 Session（交接信息从 checkpoint.md 取）
+    session_id = ""
+    continuation = "end"
+    try:
+        from ci.v3.activity import ActivityStore as _AS
+        _st = _AS(args.activity_dir)
+        _wake = _st.load_wake()
+        if _wake is not None:
+            continuation = _wake.continuation or "end"
+        if run_state is not None and run_state.session_id:
+            if continuation == "continue":
+                session_id = run_state.session_id
+    except Exception as exc:                    # noqa: BLE001
+        print(json.dumps({"session_error": str(exc)},
+                         ensure_ascii=False), file=sys.stderr)
+    if session_id:
+        cmd += ["--session-id", session_id]
+    cmd.append(WAKE_PROMPT)
     env = {**os.environ}
     # ⚠️ `dsh.CMD` 是个 batch shim，里面调 `node` ⇒ node 必须在 PATH 上。
     #    小白马上 node 在 D:\dsh\node（小白马部署脚本会把它加进 PATH，
@@ -375,6 +411,25 @@ def main(argv: list[str] | None = None) -> int:
         # ⚠️ 无论回合成功失败都要放锁——否则下一次唤醒会被自己的残留锁挡住。
         #    用 token 放（take_over 保留了 token）。
         gate.release(token)
+
+    # ── 3. 落 Run 状态（Run 身份 + 本次用的 Session）──────────
+    # ⚠️ **Run 跨 Session**：Session 换了，但 Run 还在
+    #    （用户 2026-12-12：> 一个 Run 可以跨越多个 Session）。
+    try:
+        from ci.v3.activity import ActivityStore as _AS2, RunState as _RS
+        _st2 = _AS2(args.activity_dir)
+        _prev = _st2.load_run()
+        _run_id = (_prev.run_id if _prev else "") or ("run_" + datetime.now().strftime("%Y%m%d-%H%M%S"))
+        _st2.save_run(_RS(
+            run_id=_run_id,
+            status="active",
+            session_id=session_id,
+            last_wake_at=datetime.now().isoformat(timespec="seconds"),
+            continuation=continuation,
+        ))
+    except Exception as exc:                    # noqa: BLE001
+        print(json.dumps({"run_persist_error": str(exc)},
+                         ensure_ascii=False), file=sys.stderr)
 
     # ⚠️ Windows 控制台默认 GBK ⇒ 打印模型输出里的中文/符号会抛
     #    UnicodeEncodeError，**把一次成功的回合变成失败**（2026-12-12 实测）。

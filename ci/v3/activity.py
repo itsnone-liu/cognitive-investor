@@ -134,6 +134,10 @@ class RunState:
     updated_at: str = ""
     status: str = "active"
     note: str = ""
+    #: 上次真正醒来的时间（保底间隔用它算）
+    last_wake_at: str = ""
+    #: 本次醒来**怎么接续**（continue / new_session / end）
+    continuation: str = "end"
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -143,6 +147,8 @@ class RunState:
             "updated_at": self.updated_at,
             "status": self.status,
             "note": self.note,
+            "last_wake_at": self.last_wake_at,
+            "continuation": self.continuation,
         }
 
     @classmethod
@@ -154,6 +160,8 @@ class RunState:
             updated_at=str(data.get("updated_at") or ""),
             status=str(data.get("status") or "active"),
             note=str(data.get("note") or ""),
+            last_wake_at=str(data.get("last_wake_at") or ""),
+            continuation=str(data.get("continuation") or "end"),
         )
 
 
@@ -314,7 +322,7 @@ class RunController:
         #    「没有意图时多久可以起一次」，**不是**「要不要起」。
         if fallback_minutes <= 0:
             return {"start": True, "reason": "no_intent",
-                    "continuation": "resume"}
+                    "continuation": "end"}
         run = self.store.load_run()
         last = getattr(run, "last_wake_at", "") if run else ""
         if last:
@@ -328,5 +336,5 @@ class RunController:
                     return {"start": False, "reason": "fallback_not_due",
                             "age_minutes": round(age, 1)}
         return {"start": True, "reason": "fallback",
-                "continuation": "resume"}
+                "continuation": "end"}
 
