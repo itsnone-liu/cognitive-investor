@@ -131,10 +131,15 @@ def _assert_subscription_only(targets: list[ModelTarget], cfg_path: Path) -> Non
 def _load_trading_policy_for(cfg_path: Path):
     """为某个配置文件找到并读出交易规则政策。
 
-    ⚠️ 政策文件路径的来源：
-      ① 环境变量 `CI_TRADING_POLICY`（显式指定，最高优先级）
-      ② 配置同目录的 `v3.yaml` 的 `trading_policy.path`
-      ③ 配置同目录的 `trading-policy.yaml`（默认名）
+    ⚠️ 政策文件路径的来源（**优先级从高到低**）：
+      ① 环境变量 `CI_TRADING_POLICY`（运维显式指定，最高优先级）
+      ② **`v3.yaml` 的 `trading_policy.path`**（用户决定的唯一权威引用）
+      ③ 配置同目录的 `trading-policy.yaml`（默认名，兜底）
+
+    ⚠️ 2026-12-12 审阅修正：之前是"同目录同名文件**优先**"，
+    `v3.yaml` 的显式引用反而排在后面 ⇒ **"唯一权威"名不副实**
+    （改配置目录里的同名文件就能换掉权威源，而 v3.yaml 还写着旧路径）。
+    ⇒ 现在 **`v3.yaml` 的显式引用优先**。
 
     ⚠️ **读不到就抛**——不静默回退到代码默认值。
     （静默回退 = 又变成"代码里的默认值说了算"，政策文件就只是一张纸。）
@@ -143,20 +148,24 @@ def _load_trading_policy_for(cfg_path: Path):
         DEFAULT_POLICY_FILENAME,
         TradingPolicyError,
         load_policy,
+        policy_path_from_v3,
     )
 
     env = os.environ.get("CI_TRADING_POLICY")
     if env:
         return load_policy(env)
 
+    # ② `v3.yaml` 的显式引用优先（**唯一权威**的真正含义）
+    v3 = Path(cfg_path).parent / "v3.yaml"
+    if v3.exists():
+        raw = yaml.safe_load(v3.read_text(encoding="utf-8")) or {}
+        if (raw.get("trading_policy") or {}).get("path"):
+            return load_policy(policy_path_from_v3(v3))
+
+    # ③ 同目录默认名（兜底）
     sibling = Path(cfg_path).parent / DEFAULT_POLICY_FILENAME
     if sibling.exists():
         return load_policy(sibling)
-
-    # 退到 v3.yaml 的引用
-    v3 = Path(cfg_path).parent / "v3.yaml"
-    if v3.exists():
-        return load_policy(v3)
     raise TradingPolicyError(
         f"找不到交易规则政策文件（{sibling} 不存在，{v3} 也没有）——"
         f"交易规则必须有唯一权威来源，不能回退到代码默认值")

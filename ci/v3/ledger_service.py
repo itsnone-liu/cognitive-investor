@@ -68,16 +68,31 @@ _GOAL_SUBCOMMANDS = frozenset({
     "list", "get", "search", "propose", "revise",
     "set_status", "events", "injection", "reparent", "merge",
 })
-#: 预算侧开放的子命令。
+#: 预算侧对 **Alpha 身份**开放的子命令：**只读**。
 #:
-#: ⚠️ **reserve/settle 也在里面**，这是有意的：
-#: 预算网关（budget-gate 插件，跑在 Alpha 进程里）需要记账，
-#: 而"额度够不够"的判断**必须由持有账本的服务做**
-#: ——`reserve()` 是原子的（先查占用再落账），在客户端做就失去意义了。
+#: ⚠️ 2026-12-12 审阅修正（意见四）：
+#: 之前 `reserve/settle/void/reap` 也在白名单里，理由是
+#: "budget-gate 跑在 Alpha 进程里需要记账"。
+#: 但那个理由在**模型网关成为唯一计量权威**之后就不成立了：
 #:
-#: ⇒ Alpha 通过服务 reserve，服务原子地判断额度 ⇒ 绕不过去。
+#:   - 所有模型消耗现在由**模型网关**原子预留+结算（它持有凭据、也持有账本）；
+#:   - DSH 侧的 `budget-gate` 降级为**观测 + 提前结束活动**，不再记账；
+#:   - ⇒ Alpha 侧**不再需要**直接调用 reserve/settle。
+#:
+#: ⇒ 收回这些写接口。文件隔离之外，**接口权限**也才算隔离。
+#:
+#: ⚠️ 这不影响**模型网关**：它是**服务进程**（dorgu 身份），
+#:    直接打开权威库，不经过这个对外接口。
 _BUDGET_SUBCOMMANDS = frozenset({
-    "report", "calibration", "reserve", "settle", "void", "reap",
+    "report", "calibration",
+})
+
+#: 预算侧的**写**子命令（只允许**服务进程自己**用，不对外开放）。
+#:
+#: ⚠️ 保留它们是为了让"服务内部"也能走同一套 CLI 逻辑（不重写业务规则），
+#:    但**对外的命名管道接口不再暴露**。
+_BUDGET_WRITE_SUBCOMMANDS = frozenset({
+    "reserve", "settle", "void", "reap", "set-limit",
 })
 
 

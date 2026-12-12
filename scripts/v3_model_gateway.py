@@ -35,12 +35,17 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--day-offset-hours", type=int, default=8)
     ap.add_argument("--port-file", default="",
                     help="把实际监听的端口写到这个文件（端口写 0 时有用）")
+    ap.add_argument("--caller-token", default="",
+                    help="调用者令牌（可选）。本地 HTTP 地址**不等于**身份认证"
+                         "（同机任何进程都能打这个端口）⇒ 配了就必须在"
+                         "请求头 X-CI-Caller-Token 里带对，否则 401。")
     args = ap.parse_args(argv)
 
     serve(args.host, args.port,
           spec_path=args.spec, budget_db=args.budget_db,
           pool=args.pool, day_offset_hours=args.day_offset_hours,
-          port_file=args.port_file or None)
+          port_file=args.port_file or None,
+          caller_token=args.caller_token)
     return 0
 
 

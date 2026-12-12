@@ -25,6 +25,7 @@ import pytest
 
 from ci.v3.budget import BudgetGateway  # noqa: E402
 
+from conftest import post, start_gateway  # noqa: E402
 from ci.v3.model_gateway import (  # noqa: E402
     _estimate_input,
     load_upstreams,
@@ -120,7 +121,93 @@ def _today() -> str:
     return (datetime.now(timezone.utc) + timedelta(hours=8)).strftime("%Y-%m-%d")
 
 
-def _fake_upstream() -> tuple[str, list[dict]]:
+def test_upstream_table_keeps_keys_out_of_config(tmp_path: Path) -> None:
+    """上游表**不存明文 key**——只存"从哪个环境变量取"。"""
+    spec = tmp_path / "upstreams.yaml"
+    spec.write_text(
+        "providers:\n"
+        "  glm-coding:\n"
+        "    base_url: https://example.invalid/v1\n"
+        "    api_key_env: GLM_API_KEY\n",
+        encoding="utf-8")
+    # ⚠️ 没设 GLM_API_KEY ⇒ 该上游**不注册**（网关不持��的 key 就不用它）。
+    assert load_upstreams(spec) == {}
+    import os
+    os.environ["GLM_API_KEY"] = "test-key-not-a-real-one"
+    try:
+        ups = load_upstreams(spec)
+        assert "glm-coding" in ups
+        up = ups["glm-coding"]
+        assert up.key_env == "GLM_API_KEY"
+        # ⚠️ 绝对不能把 key 本身写进**配置文件**
+        #    （Upstream 对象里当然有 key——它就住在网关进程里）
+        assert "test-key-not-a-real-one" not in spec.read_text(encoding="utf-8")
+    finally:
+        os.environ.pop("GLM_API_KEY", None)
+
+
+def test_upstream_table_missing_file_is_empty(tmp_path: Path) -> None:
+    assert load_upstreams(tmp_path / "nope.yaml") == {}
+
+
+# ── 输入估算 ──────────────────────────────────────────────────────
+
+def test_estimate_input_counts_messages_and_tools() -> None:
+    payload = {
+        "messages": [
+            {"role": "user", "content": "x" * 400},
+            {"role": "assistant", "content": "y" * 100},
+        ],
+        "tools": [{"name": "t", "description": "z" * 200}],
+    }
+    n = _estimate_input(payload)
+    assert n > 0
+    # 多加一条消息应当估得更高
+    more = dict(payload)
+    more["messages"] = payload["messages"] + [{"role": "user", "content": "w" * 100}]
+    assert _estimate_input(more) > n
+
+
+def test_estimate_input_handles_empty() -> None:
+    assert _estimate_input({}) == 0
+    assert _estimate_input({"messages": []}) == 0
+
+
+# ── 网关行为（真起一个服务） ──────────────────────────────────────
+
+class _FakeUpstream:
+    """假的上游：记录收到的 key 与请求，返回固定 usage。"""
+
+    def __init__(self) -> None:
+        self.seen_key = None
+        self.seen_body = None
+        self.hits = 0
+
+    def __call__(self, path: str, body: bytes, headers: dict) -> tuple[int, bytes]:
+        self.hits += 1
+        self.seen_key = headers.get("authorization")
+        self.seen_body = json.loads(body)
+        payload = {
+            "id": "cmpl-fake",
+            "object": "chat.completion",
+            "created": 0,
+            "model": "fake-model",
+            "choices": [{"index": 0, "message": {"role": "assistant", "content": "ok"},
+                         "finish_reason": "stop"}],
+            "usage": {"prompt_tokens": 1234, "completion_tokens": 56,
+                      "total_tokens": 1290},
+        }
+        return 200, json.dumps(payload).encode("utf-8")
+
+
+# ── 网关行为（真起一个服务） ──────────────────────────────────────
+def _today() -> str:
+    """网关用的"账本日"（本地日历日，+8 区）——必须和网关算的一致。"""
+    from datetime import datetime, timedelta, timezone
+    return (datetime.now(timezone.utc) + timedelta(hours=8)).strftime("%Y-%m-%d")
+
+
+def fake_upstream_unused() -> tuple[str, list[dict]]:
     """起一个假的 OpenAI 兼容上游，记录收到的请求头与体。"""
     seen: list[dict] = []
 
@@ -225,12 +312,12 @@ def _start_gateway(spec: Path, budget_db: Path, *, port: int = 0
     return bound, stop
 
 
-def test_gateway_proxies_with_its_own_key(tmp_path: Path) -> None:
+def test_gateway_proxies_with_its_own_key(tmp_path: Path, fake_upstream) -> None:
     """网关转发时用的是**网关自己的 key**，不要求调用方带 key。
 
     ⇒ Alpha 只需要知道网关地址；真 key 不出网关。
     """
-    upstream, seen = _fake_upstream()
+    upstream, seen = fake_upstream
     spec = tmp_path / "upstreams.yaml"
     spec.write_text(
         "providers:\n"
@@ -245,9 +332,9 @@ def test_gateway_proxies_with_its_own_key(tmp_path: Path) -> None:
         db = tmp_path / "budget.db"
         gw = BudgetGateway(db)
         gw.set_limit(_today(), 100_000)
-        port, stop = _start_gateway(spec, db)
+        port, stop = start_gateway(spec, db)
         try:
-            status, body = _post(port, {"model": "test-prov",
+            status, body = post(port, {"model": "test-prov",
                                         "messages": [{"role": "user",
                                                       "content": "hi"}]})
             assert status == 200, body
@@ -261,12 +348,12 @@ def test_gateway_proxies_with_its_own_key(tmp_path: Path) -> None:
 
 
 
-def test_gateway_refuses_when_budget_exhausted(tmp_path: Path) -> None:
+def test_gateway_refuses_when_budget_exhausted(tmp_path: Path, fake_upstream) -> None:
     """额度用完 ⇒ 网关直接 429，**不打到上游**。
 
     ⇒ 这就是"绕过 DSH 也绕不过额度"的那一道。
     """
-    upstream, seen = _fake_upstream()
+    upstream, seen = fake_upstream
     spec = tmp_path / "upstreams.yaml"
     spec.write_text(
         "providers:\n"
@@ -282,9 +369,9 @@ def test_gateway_refuses_when_budget_exhausted(tmp_path: Path) -> None:
         # 先把它花掉（模拟"已经用超了"）
         res = gw.reserve(_today(), est_input=9, max_output=1)
         gw.settle(res, input_tokens=10, output_tokens=0)
-        port, stop = _start_gateway(spec, db)
+        port, stop = start_gateway(spec, db)
         try:
-            status, body = _post(port, {"model": "test-prov",
+            status, body = post(port, {"model": "test-prov",
                                         "messages": [{"role": "user",
                                                       "content": "hi"}]})
             assert status == 429, body
@@ -314,13 +401,13 @@ def test_settlement_failure_is_visible_not_silent() -> None:
     assert "pass" not in src, "记账失败不能静默"
 
 
-def test_gateway_streams_sse_through(tmp_path: Path) -> None:
+def test_gateway_streams_sse_through(tmp_path: Path, fake_upstream) -> None:
     """流式请求必须**透传字节**（SSE），不能缓冲成 JSON。
 
     ⇒ DSH 的 provider 适配器默认 `stream: true`；
     网关若缓冲，客户端会报 "Stream ended without finish_reason"。
     """
-    upstream, seen = _fake_upstream()
+    upstream, seen = fake_upstream
     spec = tmp_path / "upstreams.yaml"
     spec.write_text(
         "providers:\n"
@@ -333,9 +420,9 @@ def test_gateway_streams_sse_through(tmp_path: Path) -> None:
         db = tmp_path / "budget.db"
         gw = BudgetGateway(db)
         gw.set_limit(_today(), 100_000)
-        port, stop = _start_gateway(spec, db)
+        port, stop = start_gateway(spec, db)
         try:
-            status, body = _post(port, {
+            status, body = post(port, {
                 "model": "test-prov",
                 "messages": [{"role": "user", "content": "hi"}],
                 "stream": True,

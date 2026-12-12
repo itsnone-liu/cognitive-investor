@@ -141,3 +141,33 @@ def test_policy_window_contains() -> None:
     assert not w.contains("12:55")
     assert not w.contains("13:00")
     assert not w.contains("09:00")
+
+
+def test_v3_explicit_reference_beats_sibling_file(tmp_path: Path) -> None:
+    """`v3.yaml` 的**显式引用**优先于同目录的同名文件。
+
+    ⚠️ 2026-12-12 审阅：之前是"同目录同名文件优先"，
+    `v3.yaml` 的显式引用排在后面 ⇒ "唯一权威"名不副实
+    （换掉配置目录里的同名文件就能换掉权威源）。
+    """
+    import ci.config as C
+
+    doc = yaml.safe_load((ROOT / "config" / "default.yaml").read_text(encoding="utf-8"))
+    # 两个政策文件：同名（兄弟目录）与 v3.yaml 指向的另一个
+    sibling = tmp_path / "trading-policy.yaml"
+    sibling.write_text(POLICY.read_text(encoding="utf-8"), encoding="utf-8")
+
+    named = tmp_path / "the-real-policy.yaml"
+    doc2 = yaml.safe_load(POLICY.read_text(encoding="utf-8"))
+    doc2["broker"]["max_position_pct"] = 0.42      # 唯一可区分的字段
+    named.write_text(yaml.safe_dump(doc2, allow_unicode=True), encoding="utf-8")
+
+    v3 = tmp_path / "v3.yaml"
+    v3.write_text("trading_policy:\n  path: the-real-policy.yaml\n", encoding="utf-8")
+
+    cfg_path = tmp_path / "cfg.yaml"
+    cfg_path.write_text(yaml.safe_dump(doc, allow_unicode=True), encoding="utf-8")
+
+    cfg = C.load(cfg_path)
+    assert cfg.broker.max_position_pct == 0.42, (
+        "应当走 v3.yaml 显式引用的政策，而不是同目录的同名文件")
