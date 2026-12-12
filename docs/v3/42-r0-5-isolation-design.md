@@ -301,6 +301,67 @@ Alpha ──► 模型网关（持 key + 账本）──► 真 provider
 
 ---
 
+## 5. 沙箱 ACL 的坑（2026-12-12 实测，重要）
+
+### 症状
+
+Alpha 报上来：
+
+> `pwsh` 每次调用先在 workspace 根做 `grantWrite`，报
+> `SetNamedSecurityInfoW failed (Win32 5): grantWrite(D:\dsh\ci\cognitive-investor)`。
+> 连只读命令都不执行。
+
+### 沙箱要求什么（官方文档原话）
+
+> The directory must be owned by the caller AND grant WRITE_OWNER
+> (the label lives in the SACL; owner-implicit rights cover only
+> READ_CONTROL and WRITE_DAC). — a Full-control workspace satisfies both.
+
+⚠️ **owner 隐含权限不含 WRITE_OWNER** ⇒ 光"是 owner"不够，
+还要**显式**的 WRITE_OWNER（写 SACL 要用）。
+
+### 真正的根因：`icacls /grant:r` 会清掉继承项
+
+仓库根 `D:\dsh\ci\cognitive-investor` 的 DACL 里
+**对 alpha-svc 一条 ACE 都没有**——而子目录 `ci/`、`ci/v3/` 都有 `(R)`+`(RX)`。
+
+原因：做隔离时用了 `icacls /grant:r` 改 DACL。
+**`/grant:r` 是"替换"语义**（replace），会把继承来的 ACE 一并清掉。
+根目录上 alpha-svc 的只读权限原本是**继承**来的 ⇒ 被清掉了。
+
+⇒ 同一个原因造成**两个**症状：
+① `cd` 进仓库根静默失败（cmd 要 ListDirectory，不是 Traverse）
+② 沙箱改不了根的 DACL/SACL ⇒ `SetNamedSecurityInfoW` ⇒ **Win32 5**
+
+### 修法与可重复化
+
+- 仓库根补回 alpha-svc 的 `(RX)`（**只读**，不放宽任何写权限）。
+- **`scripts/r0_5_acl_harden.py`**：把隔离基线写成代码
+  —— `--check` 核对、`--apply` 施加。
+  ⚠️ 用 `icacls /grant`（**不是** `/grant:r`）。
+  ⇒ 以后改 ACL 不再靠手工记忆，也不再漏。
+
+### 实测
+
+    沙箱 init OK（D:\dsh\ci\cognitive-investor，alpha-svc 身份）
+    child exit 0 → "SANDBOX_READONLY_CMD_OK"
+    能列举仓库根（.gitignore 可见）
+    回合日志里 Win32 5 / grantWrite 匹配数 = 0
+
+隔离回归（探针，alpha-svc 身份）：控制面 7 个路径**写全拒**；
+`bridge.env` **读也拒**；环境里无任何 key；自己的工作空间可写。
+
+### 附带的收获
+
+- `scripts/v3_wake_run.py`：Alpha 会话的 cwd 改成**它自己的工作空间**
+  ⇒ 沙箱的 workspace root 就是它该写的地方，
+  **顺带加强了隔离**（CI 源码根由权威服务与生产身份负责）。
+- Windows 控制台 GBK 的老坑又踩了一次（打印中文/✅ 抛 UnicodeEncodeError）
+  ⇒ `r0_5_acl_harden.py` 也加了 UTF-8 stdout 保护。
+
+
+---
+
 ## 3. 已完成 / 未完成（诚实清单）
 
 | 步骤 | 状态 | 证据 |
