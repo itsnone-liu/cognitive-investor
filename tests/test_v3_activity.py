@@ -1,0 +1,101 @@
+"""Alpha 活动状态（`ci/v3/activity.py`）的契约测试。
+
+用户 2026-12-12 的划分：
+
+| 状态 | 控制主体 |
+|---|---|
+| 根目标、交易规则 | 用户 |
+| 资源额度、权限范围 | 用户 |
+| 派生目标体系 | Alpha |
+| 下一次活动时间及条件 | Alpha |
+| 工作状态、交接内容 | Alpha |
+| 实际启动进程、运行锁、资源检查 | Runtime |
+
+⇒ 唤醒意图是 **Alpha 自己的**，
+   **不经过**账本服务（那层只管权威状态）。
+   Runtime 只**读**它并执行，不审批。
+"""
+
+from __future__ import annotations
+
+import json
+from datetime import datetime, timedelta
+from pathlib import Path
+
+import pytest
+
+from ci.v3.activity import (
+    ActivityStore,
+    RunState,
+    WakeIntent,
+)
+
+
+@pytest.fixture
+def store(tmp_path: Path) -> ActivityStore:
+    return ActivityStore(tmp_path / "alpha-work")
+
+def test_wake_intent_relative_delay() -> None:
+    """相对延迟：比绝对时间好用（Alpha 说"过一会儿"）。"""
+    from datetime import datetime
+    from ci.v3.activity import WakeIntent
+
+    before = datetime.now().astimezone()
+    intent = WakeIntent.make(delay_seconds=3600, reason="等新数据")
+    assert intent.wake_at
+    assert intent.due() is False
+    assert intent.continuation == "continue"
+
+
+def test_wake_intent_due_when_time_passes() -> None:
+    """到了时间就该 due。"""
+    from datetime import datetime, timedelta
+    from ci.v3.activity import WakeIntent
+
+    intent = WakeIntent.make(delay_seconds=-10)
+    assert intent.due() is True
+
+
+def test_no_wake_at_means_never_due() -> None:
+    """没有唤醒意图 = 永不唤醒（由保底机制兜底）。"""
+    from ci.v3.activity import WakeIntent
+
+    assert WakeIntent.make(reason="x").due() is False
+
+
+def test_run_state_roundtrip(tmp_path) -> None:
+    store = ActivityStore(tmp_path)
+    st = RunState(run_id="run_001", status="active", session_id="s1")
+    store.save_run(st)
+    back = store.load_run()
+    assert back is not None
+    assert back.run_id == st.run_id
+    assert back.session_id == st.session_id
+
+def test_checkpoint_roundtrip(tmp_path) -> None:
+    store = ActivityStore(tmp_path)
+    store.save_checkpoint("# 交接\n未完成：检验 A/B\n")
+    assert "未完成" in store.load_checkpoint()
+
+def test_wake_intent_roundtrip(tmp_path) -> None:
+    store = ActivityStore(tmp_path)
+    intent = WakeIntent.make(delay_seconds=60, reason="等数据")
+    store.save_wake(intent)
+    back = store.load_wake()
+    assert back is not None
+    assert back.reason == "等数据"
+    assert back.due() is False
+
+def test_clear_wake(tmp_path) -> None:
+    store = ActivityStore(tmp_path)
+    store.save_wake(WakeIntent.make(delay_seconds=60))
+    store.clear_wake()
+    assert store.load_wake() is None
+
+
+def test_lifecycle_states_are_distinct() -> None:
+    st = RunState(run_id="r1", status="active")
+    for s in ("sleeping", "handoff", "done", "failed"):
+        st.status = s
+        assert st.status == s
+

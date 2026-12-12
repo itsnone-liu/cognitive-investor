@@ -1,0 +1,252 @@
+r"""Alpha 的**活动状态**（R2）——它自己的，不是权威状态。
+
+## 归属（用户 2026-12-12 的划分）
+
+| 状态 | 控制主体 |
+|---|---|
+| 根目标、交易规则 | 用户 |
+| 资源额度、权限范围 | 用户 |
+| 派生目标体系 | Alpha |
+| 下一次活动时间及条件 | Alpha |
+| 工作状态、交接内容 | Alpha |
+| 实际启动进程、运行锁、资源检查 | Runtime |
+
+Alpha 决定自己什么时候需要再次思考，Runtime 负责在适当的时候启动认知活动。
+Runtime **不审批** Alpha 选择的唤醒时间，也**不判断**它提出的唤醒理由是否有价值——
+只检查实际运行是否满足外部权威约束（权限、额度、运行锁）。
+
+## 为什么不经过账本服务
+
+唤醒意图、Run 身份、交接内容都是 **Alpha 自己的**状态，不是权威状态。
+⇒ 放在 Alpha 自己的工作空间（`D:\dsh\alpha\work`），程序只读执行。
+
+## 三个文件（不建库）
+
+| 文件 | 用途 |
+|---|---|
+| `run.json` | 当前 Run 的身份与状态 |
+| `next_wake.json` | 下一次活动意图 |
+| `checkpoint.md` | 交接内容（复用 `ci/v3/checkpoint.py` 的结构） |
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import uuid
+from dataclasses import dataclass, field
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from typing import Any
+
+CONTINUATIONS = ("continue", "new_session", "end")
+
+
+@dataclass
+class WakeIntent:
+    """Alpha 的下一次活动意图。
+
+    ⚠️ **这是参考，不是任务指令**（用户 2026-12-12）：
+    > 下一次醒来以后，Alpha 可能发现环境已经改变，原来的研究不再有价值，
+    > 于是选择其他方向。这应该是允许的。
+    """
+
+    wake_at: str = ""
+    reason: str = ""
+    continuation: str = "continue"
+    run_id: str = ""
+    created_at: str = ""
+
+    @classmethod
+    def make(cls, *, wake_at: str = "", reason: str = "",
+               continuation: str = "continue", run_id: str = "",
+               delay_seconds: int | None = None) -> "WakeIntent":
+        """造一个意图。`delay_seconds` 是**相对延迟**（比绝对时间好用）。
+
+        ⚠️ 时区：本地时间（Asia/Shanghai），带偏移量存，
+        避免跨时区/夏令时算错。
+        """
+        if continuation not in CONTINUATIONS:
+            raise ValueError(f"continuation 只能是 {CONTINUATIONS}")
+        now = datetime.now().astimezone()
+        if not wake_at and delay_seconds is not None:
+            wake_at = (now + timedelta(seconds=delay_seconds)).isoformat()
+        return cls(wake_at=wake_at, reason=reason, continuation=continuation,
+                   run_id=run_id, created_at=now.isoformat(timespec="seconds"))
+
+    def to_dict(self) -> dict[str, Any]:
+        return {"wake_at": self.wake_at, "reason": self.reason,
+                "continuation": self.continuation, "run_id": self.run_id,
+                "created_at": self.created_at}
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> "WakeIntent":
+        return cls(wake_at=str(data.get("wake_at") or ""),
+                   reason=str(data.get("reason") or ""),
+                   continuation=str(data.get("continuation") or "continue"),
+                   run_id=str(data.get("run_id") or ""),
+                   created_at=str(data.get("created_at") or ""))
+
+    def due(self, now: datetime | None = None) -> bool:
+        """到了唤醒时间吗。
+
+        ⚠️ **没有意图 = 永不唤醒**（由外部保底机制兜底）。
+        """
+        if not self.wake_at:
+            return False
+        moment = now or datetime.now().astimezone()
+        try:
+            when = datetime.fromisoformat(self.wake_at)
+        except ValueError:
+            return False
+        if when.tzinfo is None:
+            when = when.replace(tzinfo=moment.tzinfo)
+        return moment >= when
+
+    def is_valid(self) -> bool:
+        return self.continuation in CONTINUATIONS
+
+
+@dataclass
+class RunState:
+    """当前**活动**（Run）的身份与状态。
+
+    ## Run vs Session
+
+    用户 2026-12-12：
+    > Run 是一个相对完整的自主活动过程。
+    > Session 是这个活动过程中的临时认知空间。
+    > 一个 Run 可以跨越多个 Session，也可以中途休眠，
+    > 在条件满足之后继续。
+
+    ⇒ `run_id` 在 Session 之间**不变**；`session_id` 每个 Session 换一个。
+    """
+
+    run_id: str
+    session_id: str = ""
+    started_at: str = ""
+    updated_at: str = ""
+    status: str = "active"
+    note: str = ""
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "run_id": self.run_id,
+            "session_id": self.session_id,
+            "started_at": self.started_at,
+            "updated_at": self.updated_at,
+            "status": self.status,
+            "note": self.note,
+        }
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> "RunState":
+        return cls(
+            run_id=str(data.get("run_id") or ""),
+            session_id=str(data.get("session_id") or ""),
+            started_at=str(data.get("started_at") or ""),
+            updated_at=str(data.get("updated_at") or ""),
+            status=str(data.get("status") or "active"),
+            note=str(data.get("note") or ""),
+        )
+
+
+class ActivityStore:
+    r"""Alpha 活动状态的**文件存储**（R2 第一版：几个文件，不建库）。
+
+    ## 为什么是文件
+
+    用户 2026-12-12：
+    > 第一版甚至可以只使用几个持久化文件，不需要再建数据库。
+
+    ## 位置
+
+    默认在 Alpha 自己的活动空间（`D:\dsh\alpha\work`）——
+    这是 **Alpha 自己的状态**，不是权威状态 ⇒ 不经过账本服务。
+    """
+
+    def __init__(self, directory: str | Path) -> None:
+        self.dir = Path(directory)
+        self.dir.mkdir(parents=True, exist_ok=True)
+
+    # ---------------- 路径 ----------------
+
+    @property
+    def run_path(self) -> Path:
+        return self.dir / "run.json"
+
+    @property
+    def wake_path(self) -> Path:
+        return self.dir / "next_wake.json"
+
+    @property
+    def checkpoint_path(self) -> Path:
+        return self.dir / "checkpoint.md"
+
+    def __init__(self, directory: str | Path) -> None:
+        self.dir = Path(directory)
+        self.dir.mkdir(parents=True, exist_ok=True)
+
+    def load_run(self) -> RunState | None:
+        try:
+            raw = self.run_path.read_text(encoding="utf-8")
+        except OSError:
+            return None
+        try:
+            data = json.loads(raw)
+        except json.JSONDecodeError:
+            return None
+        if not isinstance(data, dict):
+            return None
+        try:
+            return RunState.from_dict(data)
+        except (TypeError, ValueError):
+            return None
+
+    def save_run(self, state: RunState) -> None:
+        atomic_write(self.run_path, json.dumps(
+            state.to_dict(), ensure_ascii=False, indent=2))
+
+    # ---------------- 唤醒意图 ----------------
+
+    def load_wake(self) -> WakeIntent | None:
+        try:
+            raw = self.wake_path.read_text(encoding="utf-8")
+            return WakeIntent.from_dict(json.loads(raw))
+        except (OSError, ValueError):
+            return None
+
+    def save_wake(self, intent: WakeIntent) -> None:
+        atomic_write(self.wake_path, json.dumps(
+            intent.to_dict(), ensure_ascii=False, indent=2))
+
+    def clear_wake(self) -> None:
+        try:
+            self.wake_path.unlink()
+        except OSError:
+            pass
+
+    # ---------------- 交接 ----------------
+
+    def load_checkpoint(self) -> str:
+        try:
+            return self.checkpoint_path.read_text(encoding='utf-8')
+        except OSError:
+            return ''
+
+    def save_checkpoint(self, text):
+        atomic_write(self.checkpoint_path, text or '')
+
+
+def atomic_write(path: Path, text: str) -> None:
+    """原子写：崩了不能留下半个文件。
+
+    ⚠️ 交接文件与唤醒意图都可能被**读到一半**——
+    先写临时文件再 rename ⇒ 读到的永远是完整的旧版或完整的新版。
+    """
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(path.suffix + ".tmp")
+    tmp.write_text(text, encoding="utf-8")
+    os.replace(tmp, path)
+
