@@ -130,6 +130,37 @@ def _budget_day(offset_hours: int) -> str:
     return now.strftime("%Y-%m-%d")
 
 
+def _alpha_workspace() -> str | None:
+    """Alpha 会话该在哪个目录里工作。
+
+    ⚠️ **必须是 Alpha 自己的工作空间**，不是 CI 源码根。理由（2026-12-12 实测）：
+
+    DSH 的 Windows ACL 沙箱要在 workspace 根上做 `grantWrite`——
+    写 capability-SID 的 ACE **和** Low 完整性标签（SACL）。
+    沙箱文档原话：
+        "The directory must be owned by the caller AND grant WRITE_OWNER
+         (the label lives in the SACL; owner-implicit rights cover only
+         READ_CONTROL and WRITE_DAC)."
+
+    而 CI 源码根 `D:\\dsh\\ci\\cognitive-investor` 的 owner 是 alpha-svc，
+    它只有 (R)/(RX) ⇒ **没有 WRITE_OWNER** ⇒ grantWrite 报 Win32 5
+    ⇒ Alpha 连只读命令都跑不了（它自己报上来的）。
+
+    ⇒ 把会话 cwd 指到 Alpha 自己的工作空间：
+      ① 沙箱能正常 provision（实测 init OK、子进程可写）；
+      ② **顺带加强了隔离**——Alpha 的沙箱本来就只该写自己的工作空间，
+         而 CI 源码根由权威服务与生产身份负责。
+
+    返回 None 表示"沿用调用者的 cwd"（本地开发时保持原行为）。
+    """
+    dsh_home = os.environ.get("DSH_HOME", "")
+    if not dsh_home:
+        return None
+    home = Path(dsh_home)
+    # DSH_HOME=<...>/alpha/home ⇒ 工作空间是 <...>/alpha/work
+    work = home.parent / "work"
+    return str(work) if work.is_dir() else None
+
 def _run_round(cmd: list[str], *, cwd: str | None, env: dict[str, str],
                timeout: int, log_path: Path) -> dict[str, Any]:
     """跑一次 alpha 回合，输出落文件。"""
@@ -178,7 +209,13 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--env-file", default="",
                     help="模型凭据所在的 env 文件（只加载 KEY/TOKEN/SECRET/BASE_URL）")
     ap.add_argument("--profile", default="alpha")
-    ap.add_argument("--cwd", default="")
+    ap.add_argument("--cwd", default="",
+                    help="Alpha 会话的工作目录（= 沙箱的 workspace root）。"
+                         "⚠️ 必须是 **Alpha 自己的**工作空间：沙箱要在 workspace 根上"
+                         "写 capability-SID 的 ACE 和 Low 标签，那需要对该目录有 "
+                         "WRITE_DAC **且** WRITE_OWNER；CI 源码根没有 ⇒ "
+                         "grantWrite 报 Win32 5（2026-12-12 实测）。"
+                         "留空则自动取 DSH_HOME 同级的 work 目录。")
     ap.add_argument("--timeout", type=int, default=3600)
     ap.add_argument("--log", default="")
     ap.add_argument("--release-token", default="",
@@ -300,7 +337,7 @@ def main(argv: list[str] | None = None) -> int:
         env.update(_load_env_file(args.env_file))
     log_path = Path(args.log or (lock_path.parent / "wake-last.log"))
     try:
-        result = _run_round(cmd, cwd=args.cwd or None, env=env,
+        result = _run_round(cmd, cwd=args.cwd or _alpha_workspace(), env=env,
                             timeout=args.timeout, log_path=log_path)
     finally:
         # ⚠️ 无论回合成功失败都要放锁——否则下一次唤醒会被自己的残留锁挡住。
