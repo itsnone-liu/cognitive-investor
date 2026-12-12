@@ -99,8 +99,14 @@ class WakeIntent:
             when = datetime.fromisoformat(self.wake_at)
         except ValueError:
             return False
-        if when.tzinfo is None:
+        # ⚠️ **两边必须同为 naive 或同为 aware**，否则比较会抛
+        #    TypeError（offset-naive vs offset-aware）。
+        #    `wake_at` 可能来自 ISO 串（带不带时区都可能），
+        #    `now` 也可能来自 naive 的 datetime.now()。
+        if when.tzinfo is None and moment.tzinfo is not None:
             when = when.replace(tzinfo=moment.tzinfo)
+        elif when.tzinfo is not None and moment.tzinfo is None:
+            moment = moment.replace(tzinfo=when.tzinfo)
         return moment >= when
 
     def is_valid(self) -> bool:
@@ -249,4 +255,75 @@ def atomic_write(path: Path, text: str) -> None:
     tmp = path.with_suffix(path.suffix + ".tmp")
     tmp.write_text(text, encoding="utf-8")
     os.replace(tmp, path)
+
+
+
+class RunController:
+    """Runtime 侧的活动控制：**只执行，不审批**。
+
+    ## 边界（用户 2026-12-12）
+
+    > Runtime 不应审批 Alpha 选择的唤醒时间，
+    > 也不应判断它提出的唤醒理由是否有价值。
+    > 只需要检查实际运行是否满足外部权威约束。
+    """
+
+    # ⇒ 本类**不**判断 Alpha 的选择对不对，只管执行与边界。
+
+
+    def __init__(self, store: ActivityStore) -> None:
+        self.store = store
+
+    def due_intent(self, now: datetime | None = None) -> WakeIntent | None:
+        """当前**到期**的唤醒意图（没有则 None）。
+
+        ⚠️ **没有到期就不启动任何认知活动**——
+        「定期检查文件」≠「定期唤醒大模型」。
+        """
+        intent = self.store.load_wake()
+        if intent is None or not intent.is_valid():
+            return None
+        return intent if intent.due(now) else None
+
+    def decide(self, *, now: datetime | None = None,
+               fallback_minutes: int = 0) -> dict[str, Any]:
+        """**该不该现在开始一次认知活动**？
+
+        ⚠️ 三种情形：
+        ① 有到期的唤醒意图 ⇒ 启动（**不审批**它的时间与理由）
+        ② 没到期 ⇒ **不启动**（Alpha 明确安排了就别打扰它）
+        ③ 没有任何意图且超过保底间隔 ⇒ 启动（防失活）
+        """
+
+        moment = now or datetime.now()
+        intent = self.store.load_wake()
+
+        # ① 有到期意图 ⇒ 启动（不审批时间与理由）
+        if intent is not None and intent.is_valid() and intent.due(moment):
+            return {"start": True, "reason": "wake_intent_due",
+                    "intent": intent.to_dict(),
+                    "continuation": intent.continuation}
+
+        # ② 有意图但没到期 ⇒ 不启动
+        if intent is not None and intent.is_valid():
+            return {"start": False, "reason": "wake_intent_not_due",
+                    "wake_at": intent.wake_at}
+
+        # ③ 没意图 ⇒ 保底检查（防失活，但不该打断明确安排的休眠）
+        if fallback_minutes <= 0:
+            return {"start": False, "reason": "no_intent_no_fallback"}
+        run = self.store.load_run()
+        last = getattr(run, "last_wake_at", "") if run else ""
+        if last:
+            try:
+                prev = datetime.fromisoformat(last)
+            except ValueError:
+                prev = None
+            if prev is not None:
+                age = (moment - prev).total_seconds() / 60.0
+                if age < fallback_minutes:
+                    return {"start": False, "reason": "fallback_not_due",
+                            "age_minutes": round(age, 1)}
+        return {"start": True, "reason": "fallback",
+                "continuation": "resume"}
 

@@ -26,6 +26,7 @@ import pytest
 
 from ci.v3.activity import (
     ActivityStore,
+    RunController,
     RunState,
     WakeIntent,
 )
@@ -98,4 +99,31 @@ def test_lifecycle_states_are_distinct() -> None:
     for s in ("sleeping", "handoff", "done", "failed"):
         st.status = s
         assert st.status == s
+
+
+def test_due_intent_starts(tmp_path) -> None:
+    """有到期意图 ⇒ 启动（**不审批**时间与理由）。"""
+    store = ActivityStore(tmp_path)
+    ctl = RunController(store)
+    store.save_wake(WakeIntent.make(reason="等数据", delay_seconds=-1))
+    d = ctl.decide()
+    assert d["start"] is True
+    assert d["reason"] == "wake_intent_due"
+
+
+def test_not_due_intent_does_not_start(tmp_path) -> None:
+    """有意图但没到期 ⇒ **不启动**（别打扰 Alpha 安排的休眠）。"""
+    store = ActivityStore(tmp_path)
+    store.save_wake(WakeIntent.make(
+        delay_seconds=3600, reason="等交易日数据", continuation="new_session"))
+    d = RunController(store).decide()
+    assert d["start"] is False
+    assert d["reason"] == "wake_intent_not_due"
+
+
+def test_no_intent_no_fallback_does_not_start(tmp_path) -> None:
+    """没意图且没保底 ⇒ 不启动。"""
+    d = RunController(ActivityStore(tmp_path)).decide()
+    assert d["start"] is False
+    assert d["reason"] == "no_intent_no_fallback"
 
