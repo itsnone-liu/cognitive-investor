@@ -9,6 +9,7 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
 import sys
@@ -84,6 +85,45 @@ def _cmd_events(args, store) -> int:
     return 0
 
 
+def _cmd_say(args, store) -> int:
+    """把想告诉用户的话写进消息队列（**由独立投递器发出**）。
+
+    ⚠️ Alpha 只 enqueue，发送是投递器的事
+    （这样"发消息"不是模型的一次工具调用，也无法在暂停时继续外发）。
+    """
+    if not args.body.strip():
+        print(json.dumps({"ok": False, "error": "body 不能为空"},
+                         ensure_ascii=False))
+        return 1
+    key = args.dedup_key or ("say:" + hashlib.sha256(
+        args.body.encode("utf-8")).hexdigest()[:16])
+    mb = _mailbox()
+    if mb is None:
+        print(json.dumps({"ok": False, "error": "消息队列不可用"},
+                         ensure_ascii=False))
+        return 1
+    rec = mb.enqueue(kind=args.kind, body=args.body, why_now=args.why_now,
+                     goal_id=args.goal_id, dedup_key=key)
+    print(json.dumps({"ok": True, "enqueued": rec}, ensure_ascii=False))
+    return 0
+
+
+def _mailbox():
+    """Alpha 自己的消息队列（outbox）。"""
+    try:
+        from ci.v3.outbox import Outbox
+        for key in ("CI_MAILBOX_DB", "ALPHA_MAILBOX_DB"):
+            v = os.environ.get(key)
+            if v:
+                return Outbox(v)
+        root = os.environ.get("DSH_V3_ROOT")
+        if root:
+            return Outbox(Path(root) / "data" / "mailbox.db")
+        return Outbox(Path.home() / ".dsh-v3" / "data" / "mailbox.db")
+    except Exception:
+        return None
+
+
 def _cmd_event(args, store) -> int:
     """记一条**外部激活事件**（用户消息等）。
 
@@ -119,6 +159,13 @@ def main(argv: list[str] | None = None) -> int:
     sub.add_parser("end")
 
     sub.add_parser("events")
+
+    sy = sub.add_parser("say")
+    sy.add_argument("--kind", default="report")
+    sy.add_argument("--body", default="")
+    sy.add_argument("--why-now", default="")
+    sy.add_argument("--dedup-key", default="")
+    sy.add_argument("--goal-id", default="")
     ev = sub.add_parser("event")
     ev.add_argument("--kind", default="user_message")
     ev.add_argument("--text", default="")
@@ -139,6 +186,7 @@ def main(argv: list[str] | None = None) -> int:
         "end": _cmd_end,
         "event": _cmd_event,
         "events": _cmd_events,
+        "say": _cmd_say,
     }
     return handlers[args.cmd](args, store)
 
