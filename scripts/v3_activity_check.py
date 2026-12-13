@@ -54,6 +54,11 @@ def main(argv: list[str] | None = None) -> int:
                     help="到期时调用哪个唤醒脚本")
     ap.add_argument("--dry-run", action="store_true",
                     help="只报告决策，不真的启动")
+    ap.add_argument("--wake-arg", dest="extra_wake_args", action="append",
+                    default=[],
+                    help="透传给唤醒脚本的参数（可重复）。"
+                         "⚠️ **必须**把 --dsh-bin / --lock-path / --goals-db 等传过去，"
+                         "否则唤醒脚本会用默认路径 ⇒ 回合失败。")
     args = ap.parse_args(argv)
 
     activity_dir = args.activity_dir or os.environ.get("CI_ACTIVITY_DIR") or ""
@@ -82,10 +87,19 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     # 到期了 ⇒ 启动（Runtime 只执行，不审批时间与理由）
+    #
+    # ⚠️ **必须把唤醒脚本的完整参数传过去**（2026-12-13 实测踩到）：
+    #    只传 --activity-dir 会让唤醒脚本退回**默认路径** ⇒
+    #    日志写到 D:\dsh\ci\run\wake-last.log、锁也在那儿
+    #    ⇒ Alpha 的运行锁与观察状态对不上，而且缺少 DSH 二进制路径
+    #    ⇒ 回合直接失败（rc=1）。
+    wake_args = [sys.executable, args.wake_script,
+                 "--activity-dir", activity_dir,
+                 "--fallback-minutes", str(args.fallback_minutes)]
+    for extra in args.extra_wake_args:
+        wake_args.append(extra)
     proc = subprocess.run(
-        [sys.executable, args.wake_script,
-         "--activity-dir", activity_dir,
-         "--fallback-minutes", str(args.fallback_minutes)],
+        wake_args,
         cwd=str(ROOT), capture_output=True, text=True, timeout=7200)
     print(json.dumps({"checked": True, "started": True,
                       "reason": decision.get("reason"),
