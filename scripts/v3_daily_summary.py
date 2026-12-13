@@ -272,8 +272,13 @@ def main(argv: list[str] | None = None) -> int:
     # DSH_HOME=<...>/alpha/home ⇒ <...>/alpha/work ⇒ <...>/ 是部署根
     dsh_home = Path(args.dsh_home or os.environ.get("DSH_HOME") or "")
     deploy = dsh_home.parent.parent if dsh_home else Path(".")
-    learning = Path(args.learning_db or (deploy / "learning" / "learning.db"))
-    goals = Path(args.goals_db or (deploy / "ci" / "data" / "goals.db"))
+    # ⚠️ 同理：Alpha 的认知库也是它自己的
+    learning = Path(args.learning_db or (deploy / "alpha" / "cognition" / "learning.db"))
+    # ⚠️ **Alpha 的目标库是它自己的**（D:\dsh\alpha\data\goals.db），
+    #    不是旧的共享库 —— 目标体系 B 独立后，读旧库会看到**过时的目标**。
+    #    （2026-12-13 实测：汇总里出现了 Alpha 已迁移走的 gl_e8d0c9e37e）
+    goals = Path(args.goals_db or (deploy / "alpha" / "data" / "goals.db"))
+    # 额度账本**是共享的**（计量权威在账本服务，Alpha 与通用 agent 都用）
     budget = Path(args.budget_db or (deploy / "ci" / "data" / "budget.db"))
 
     lines = [f"# Alpha 行为汇总 {args.day}", "",
