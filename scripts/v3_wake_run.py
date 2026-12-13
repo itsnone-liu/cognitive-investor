@@ -327,6 +327,12 @@ def main(argv: list[str] | None = None) -> int:
     #    · 意图到期 ⇒ 消费意图（它是"用掉了"）
     #    · 外部事件 ⇒ 消费事件，但**保留** Alpha 排好的下一次预约
     _wake_intent_due = False
+    # ⚠️ **触发源**（观察期要用它区分"自主产生" vs "受用户引导"）：
+    #    wake_intent_due  = Alpha 自己排的时间到了（自主）
+    #    external_event   = 外部消息激活（受影响）
+    #    fallback         = 保底间隔（自主，但非它主动安排）
+    #    no_intent        = 没有意图（自主）
+    _trigger = "unknown"
     if not args.ignore_wake_intent:
         try:
             from ci.v3.activity import ActivityStore, RunController
@@ -334,6 +340,7 @@ def main(argv: list[str] | None = None) -> int:
             _dec = _ctl.decide(now=datetime.now(),
                               fallback_minutes=args.fallback_minutes)
             _wake_intent_due = (_dec.get("reason") == "wake_intent_due")
+            _trigger = str(_dec.get("reason") or "unknown")
             if not _dec.get("start"):
                 # ⚠️ 单行 JSON：调用方（测试、运维脚本）按第一行解析。
                 print(json.dumps({
@@ -542,6 +549,28 @@ def main(argv: list[str] | None = None) -> int:
         except Exception as exc:                # noqa: BLE001
             print(json.dumps({"event_consume_error": str(exc)},
                              ensure_ascii=False), file=sys.stderr)
+
+    # ── 2.8 记一条活动记录（**触发源在这里**）─────────────────
+    #    ⚠️ 观察期要区分「Alpha 自主产生的活动」与「受用户引导的活动」
+    #    ⇒ 必须把**触发源**持久化，否则汇总里只能靠猜。
+    try:
+        _rec = {
+            "at": datetime.now().isoformat(timespec="seconds"),
+            "trigger": _trigger,
+            "run_id": run_id,
+            "session_id": session_id,
+            "rc": result.get("rc"),
+            "elapsed_s": result.get("elapsed_s"),
+            "timed_out": result.get("timed_out"),
+            "continuation": continuation,
+            "events_delivered": len(_pending_event_ids) if _round_ok else 0,
+        }
+        _al = Path(args.activity_dir) / "activity_log.jsonl"
+        with _al.open("a", encoding="utf-8") as _fh:
+            _fh.write(json.dumps(_rec, ensure_ascii=False) + "\n")
+    except Exception as exc:                    # noqa: BLE001
+        print(json.dumps({"activity_log_error": str(exc)},
+                         ensure_ascii=False), file=sys.stderr)
 
     # ── 3. 落 Run 状态（Run 身份 + 本次用的 Session）──────────
     # ⚠️ **Run 跨 Session**：Session 换了，但 Run 还在

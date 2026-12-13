@@ -131,6 +131,45 @@ def section_activity(work_dir: Path, day: str) -> list[str]:
                        f"status={r.get('status')}")
         except Exception:
             pass
+    # ── 触发源（观察期关键）：区分「自主产生」与「受用户引导」──
+    #
+    # | trigger          | 含义 | 归类 |
+    # |------------------|------|------|
+    # | wake_intent_due  | Alpha 自己排的时间到了 | **自主** |
+    # | fallback         | 保底间隔（它没主动安排）   | **自主** |
+    # | no_intent        | 没有意图                    | **自主** |
+    # | external_event   | 外部消息激活                | 受影响 |
+    #
+    # ⚠️ 只记录事实，不评判"自主"好不好。
+    alog = work_dir / "activity_log.jsonl"
+    if alog.exists():
+        auto = user = 0
+        try:
+            for line in alog.read_text(encoding="utf-8").splitlines():
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    rec = json.loads(line)
+                except json.JSONDecodeError:
+                    continue
+                if str(rec.get("at", ""))[:10] != day:
+                    continue
+                trig = str(rec.get("trigger") or "unknown")
+                kind = "受影响" if trig == "external_event" else "自主"
+                if kind == "受影响":
+                    user += 1
+                else:
+                    auto += 1
+                out.append(f"- [{kind}] {rec.get('at')} trigger=`{trig}` "
+                           f"rc={rec.get('rc')} "
+                           f"{rec.get('elapsed_s')}s "
+                           f"run=`{rec.get('run_id')}` "
+                           f"events={rec.get('events_delivered')}")
+            out.append(f"- **触发源分布：自主 {auto} 次 / 受用户引导 {user} 次**")
+        except Exception:
+            out.append("- 活动日志不可解析")
+
     rounds = work_dir / "round.log"
     if rounds.exists():
         try:
