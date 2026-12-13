@@ -72,6 +72,30 @@ def _cmd_end(args, store) -> int:
     return 0
 
 
+def _cmd_events(args, store) -> int:
+    """看未消费的外部激活事件。
+
+    ⚠️ 事件是**激活**，不是任务指令。
+    ⇒ Alpha 自己决定要不要采纳、怎么用。
+    """
+    pending = store.pending_events()
+    print(json.dumps({"ok": True, "count": len(pending),
+                      "events": pending}, ensure_ascii=False))
+    return 0
+
+
+def _cmd_event(args, store) -> int:
+    """记一条**外部激活事件**（用户消息等）。
+
+    ⚠️ 事件是**激活**，不是**任务指令**：
+    Alpha 醒来后可以采纳、可以忽略、也可以判定环境变了而改方向。
+    """
+    rec = store.append_event(kind=args.kind, text=args.text,
+                             source=args.source, ref=args.ref)
+    print(json.dumps({"ok": True, "event": rec}, ensure_ascii=False))
+    return 0
+
+
 def _cmd_handoff(args, store) -> int:
     text = args.text
     if args.file:
@@ -94,6 +118,13 @@ def main(argv: list[str] | None = None) -> int:
     sub.add_parser("status")
     sub.add_parser("end")
 
+    sub.add_parser("events")
+    ev = sub.add_parser("event")
+    ev.add_argument("--kind", default="user_message")
+    ev.add_argument("--text", default="")
+    ev.add_argument("--source", default="")
+    ev.add_argument("--ref", default="")
+
     hp = sub.add_parser("handoff")
     hp.add_argument("--text", default="")
     hp.add_argument("--file", default="")
@@ -106,6 +137,8 @@ def main(argv: list[str] | None = None) -> int:
         "status": _cmd_status,
         "handoff": _cmd_handoff,
         "end": _cmd_end,
+        "event": _cmd_event,
+        "events": _cmd_events,
     }
     return handlers[args.cmd](args, store)
 

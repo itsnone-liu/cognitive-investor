@@ -197,6 +197,75 @@ class ActivityStore:
     def checkpoint_path(self) -> Path:
         return self.dir / "checkpoint.md"
 
+    def events_path(self) -> Path:
+        """外部激活事件（用户消息等）在 Alpha 工作空间里的落点。"""
+        return self.dir / "external_events.jsonl"
+
+    # ---------------- 外部激活事件 ----------------
+
+    def append_event(self, *, kind: str, text: str, source: str = "",
+                     ref: str = "") -> dict[str, Any]:
+        """记一条**外部激活事件**（用户消息、观察者通知……）。
+
+        ⚠️ 这是**激活事件**，不是**任务指令**：
+        它只说明"外面有东西变了，值得再看一眼"，
+        **不规定** Alpha 该做什么、往哪走。
+
+        ⇒ Alpha 醒来后可以采纳、可以忽略、也可以判定当前环境变了而改方向。
+        """
+        rec = {"kind": kind, "text": text, "source": source, "ref": ref,
+               "at": datetime.now().isoformat(timespec="seconds"),
+               "consumed_at": ""}
+        with self.events_path().open("a", encoding="utf-8") as fh:
+            fh.write(json.dumps(rec, ensure_ascii=False) + "\n")
+        return rec
+
+    def pending_events(self, limit: int = 20) -> list[dict[str, Any]]:
+        """还没被消费的外部事件。"""
+        path = self.events_path()
+        if not path.exists():
+            return []
+        out: list[dict[str, Any]] = []
+        for line in path.read_text(encoding="utf-8").splitlines():
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                rec = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            if not rec.get("consumed_at"):
+                out.append(rec)
+            if len(out) >= limit:
+                break
+        return out
+
+    def consume_events(self, ids: list[str]) -> int:
+        """标记事件已消费（Alpha 读过了）。"""
+        if not ids:
+            return 0
+        path = self.events_path()
+        if not path.exists():
+            return 0
+        now = datetime.now().isoformat(timespec="seconds")
+        keep: list[str] = []
+        n = 0
+        for line in path.read_text(encoding="utf-8").splitlines():
+            if not line.strip():
+                continue
+            try:
+                rec = json.loads(line)
+            except json.JSONDecodeError:
+                keep.append(line)
+                continue
+            if rec.get("id") in ids or (
+                    not rec.get("id") and rec.get("at") in ids):
+                rec["consumed_at"] = now
+                n += 1
+            keep.append(json.dumps(rec, ensure_ascii=False))
+        path.write_text("\n".join(keep) + ("\n" if keep else ""), encoding="utf-8")
+        return n
+
     def __init__(self, directory: str | Path) -> None:
         self.dir = Path(directory)
         self.dir.mkdir(parents=True, exist_ok=True)
@@ -305,6 +374,18 @@ class RunController:
 
         moment = now or datetime.now()
         intent = self.store.load_wake()
+
+        # ⓪ **外部激活事件**（用户消息等）⇒ 启动
+        #    ⚠️ 它是**激活事件**，不是任务指令：
+        #    只说明"外面有东西变了，值得再看一眼"。
+        #    ⇒ Alpha 醒来后可以采纳、可以忽略、可以改方向。
+        #    ⚠️ 但**不能打断进行中的活动**——那是 Runtime 的运行锁管的，
+        #    这里只决定"要不要起一次新的"。
+        events = self.store.pending_events()
+        if events:
+            return {"start": True, "reason": "external_event",
+                    "events": events,
+                    "continuation": "resume"}
 
         # ① 有到期意图 ⇒ 启动（不审批时间与理由）
         if intent is not None and intent.is_valid() and intent.due(moment):
