@@ -323,12 +323,17 @@ def main(argv: list[str] | None = None) -> int:
     #    > 也不应判断它提出的唤醒理由是否有价值。
     #    > 只需要检查实际运行是否满足外部权威约束。
     # ⇒ 意图没到期就**不启动**任何认知活动（"定期检查文件"≠"定期唤醒大模型"）。
+    # ⚠️ 记录**这次是被什么触发的**——决定后面消费什么：
+    #    · 意图到期 ⇒ 消费意图（它是"用掉了"）
+    #    · 外部事件 ⇒ 消费事件，但**保留** Alpha 排好的下一次预约
+    _wake_intent_due = False
     if not args.ignore_wake_intent:
         try:
             from ci.v3.activity import ActivityStore, RunController
             _ctl = RunController(ActivityStore(args.activity_dir))
             _dec = _ctl.decide(now=datetime.now(),
                               fallback_minutes=args.fallback_minutes)
+            _wake_intent_due = (_dec.get("reason") == "wake_intent_due")
             if not _dec.get("start"):
                 # ⚠️ 单行 JSON：调用方（测试、运维脚本）按第一行解析。
                 print(json.dumps({
@@ -381,19 +386,31 @@ def main(argv: list[str] | None = None) -> int:
         print(json.dumps({"dry_run": True}, ensure_ascii=False))
         return 0
 
-    # ── 2.0 消费唤醒意图（一次性）─────────────────────────
-    #    意图是"下一次醒来"的预约，不是常驻开关。
-    #    消费掉 ⇒ 同一份意图不会在下一个周期再触发一次
-    #    （否则 Alpha 安排一次休息，结果被反复叫醒）。
-    #    ⇒ Alpha 想继续休息，重新写一份就行。
-    #    ⚠️ 必须在 dry_run **之后**——干跑不该真的把预约吃掉。
+    # ── 2.0 消费触发源（一次性）─────────────────────────
+    #    ⚠️ **2026-12-13 Alpha 自己发现的三个缺陷之一**：
+    #    事件从不被消费 ⇒ 同一条消息会让检查器每 5 分钟起一次新 Run，
+    #    直到预算耗尽。⇒ 这里消费掉**触发本次唤醒的那个事件**。
+    #
+    #    ⚠️ **不能无条件清 next_wake.json**（Alpha 发现的第三个缺陷）：
+    #    唤醒意图是 Alpha 自己排的**下一次**预约；
+    #    本次唤醒是**事件**触发的（不是它排的时间到了）
+    #    ⇒ 预约必须保留，否则 Alpha 排好的周一 16:30 会被吃掉。
+    #    ⇒ 只有"确实是意图到期触发的唤醒"才消费意图。
+    _consumed_event_ids: list[str] = []
     try:
         _ctl2 = RunController(ActivityStore(args.activity_dir))
-        _int2 = _ctl2.store.load_wake()
-        if _int2 is not None and _int2.is_valid():
-            _ctl2.store.clear_wake()
-            print(json.dumps({"wake_intent_consumed": _int2.to_dict()},
+        _events2 = _ctl2.store.pending_events()
+        if _events2:
+            _consumed_event_ids = [str(e.get("at") or "") for e in _events2]
+            _ctl2.store.consume_events(_consumed_event_ids)
+            print(json.dumps({"events_consumed": len(_consumed_event_ids)},
                              ensure_ascii=False), file=sys.stderr)
+        if _wake_intent_due:
+            _int2 = _ctl2.store.load_wake()
+            if _int2 is not None and _int2.is_valid():
+                _ctl2.store.clear_wake()
+                print(json.dumps({"wake_intent_consumed": _int2.to_dict()},
+                                 ensure_ascii=False), file=sys.stderr)
     except Exception as exc:                    # noqa: BLE001
         print(json.dumps({"wake_consume_error": str(exc)},
                          ensure_ascii=False), file=sys.stderr)
@@ -433,6 +450,20 @@ def main(argv: list[str] | None = None) -> int:
         _wake = _st.load_wake()
         if _wake is not None:
             continuation = _wake.continuation or "end"
+        # ⚠️ **Alpha 自己发现的第二个缺陷**（2026-12-13）：
+        #    continuation **只从 next_wake.json 读** ⇒ 事件唤醒时读不到
+        #    ⇒ 落回 "end" ⇒ 每次事件唤醒都开新 Run / 新 Session，丢上下文。
+        # ⇒ **事件唤醒时**，接续方式由**事件本身**决定；
+        #    没有事件（或事件没指定）⇒ 保持 Alpha 排的意图里的方式。
+        _evs = _st.pending_events()
+        if _evs:
+            _ev_cont = str(_evs[-1].get("continuation") or "").strip()
+            if _ev_cont in ("continue", "new_session", "end"):
+                continuation = _ev_cont
+            elif _wake is None:
+                # 事件没指定接续方式 ⇒ 保守：延续当前 Run/Session
+                #（"end" 会开新 Run ⇒ 丢上下文）
+                continuation = "continue"
         if continuation == "continue" and run_state is not None:
             session_id = run_state.session_id or ""
         if continuation == "end":

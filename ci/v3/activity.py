@@ -204,7 +204,7 @@ class ActivityStore:
     # ---------------- 外部激活事件 ----------------
 
     def append_event(self, *, kind: str, text: str, source: str = "",
-                     ref: str = "") -> dict[str, Any]:
+                     ref: str = "", continuation: str = "") -> dict[str, Any]:
         """记一条**外部激活事件**（用户消息、观察者通知……）。
 
         ⚠️ 这是**激活事件**，不是**任务指令**：
@@ -212,8 +212,15 @@ class ActivityStore:
         **不规定** Alpha 该做什么、往哪走。
 
         ⇒ Alpha 醒来后可以采纳、可以忽略、也可以判定当前环境变了而改方向。
+
+        `continuation`（可选）：外部激活方**希望**怎么接续
+        （continue / new_session / end）。只是**参考**——
+        Alpha 自己仍然可以改（用户 2026-12-12：
+        "之前 Alpha 设置的唤醒理由只是下一次认知活动的参考，
+        不是不可改变的任务指令"）。
         """
         rec = {"kind": kind, "text": text, "source": source, "ref": ref,
+               "continuation": continuation,
                "at": datetime.now().isoformat(timespec="seconds"),
                "consumed_at": ""}
         with self.events_path().open("a", encoding="utf-8") as fh:

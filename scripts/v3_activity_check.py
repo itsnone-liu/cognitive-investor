@@ -98,9 +98,18 @@ def main(argv: list[str] | None = None) -> int:
                  "--fallback-minutes", str(args.fallback_minutes)]
     for extra in args.extra_wake_args:
         wake_args.append(extra)
+    # ⚠️ **不要用 text=True**（2026-12-13 实测踩到）：
+    #    Windows 控制台默认 GBK ⇒ 子进程输出里的中文/符号会让
+    #    `fh.read()` 抛 UnicodeDecodeError ⇒ **检查器自己崩掉**，
+    #    回合其实已经在跑，但没人知道结果。
+    # ⇒ 自己按 utf-8 解码，replace 掉坏字节。
     proc = subprocess.run(
         wake_args,
-        cwd=str(ROOT), capture_output=True, text=True, timeout=7200)
+        cwd=str(ROOT), capture_output=True, timeout=7200)
+    err = (proc.stderr or b"").decode("utf-8", "replace")
+    if err.strip():
+        print(json.dumps({"wake_stderr": err[:600]}, ensure_ascii=False),
+              file=sys.stderr)
     print(json.dumps({"checked": True, "started": True,
                       "reason": decision.get("reason"),
                       "rc": proc.returncode}, ensure_ascii=False))

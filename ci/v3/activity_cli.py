@@ -131,7 +131,8 @@ def _cmd_event(args, store) -> int:
     Alpha 醒来后可以采纳、可以忽略、也可以判定环境变了而改方向。
     """
     rec = store.append_event(kind=args.kind, text=args.text,
-                             source=args.source, ref=args.ref)
+                             source=args.source, ref=args.ref,
+                             continuation=args.continuation)
     print(json.dumps({"ok": True, "event": rec}, ensure_ascii=False))
     return 0
 
@@ -171,6 +172,8 @@ def main(argv: list[str] | None = None) -> int:
     ev.add_argument("--text", default="")
     ev.add_argument("--source", default="")
     ev.add_argument("--ref", default="")
+    ev.add_argument("--continuation", default="",
+                    help="希望怎么接续（continue/new_session/end）——只是参考")
 
     hp = sub.add_parser("handoff")
     hp.add_argument("--text", default="")
