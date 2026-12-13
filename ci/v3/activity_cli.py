@@ -132,7 +132,8 @@ def _cmd_event(args, store) -> int:
     """
     rec = store.append_event(kind=args.kind, text=args.text,
                              source=args.source, ref=args.ref,
-                             continuation=args.continuation)
+                             continuation=args.continuation,
+                             message_id=args.message_id)
     print(json.dumps({"ok": True, "event": rec}, ensure_ascii=False))
     return 0
 
@@ -174,6 +175,8 @@ def main(argv: list[str] | None = None) -> int:
     ev.add_argument("--ref", default="")
     ev.add_argument("--continuation", default="",
                     help="希望怎么接续（continue/new_session/end）——只是参考")
+    ev.add_argument("--message-id", default="",
+                    help="外部原始消息 id（飞书 message_id）——用作事件 id")
 
     hp = sub.add_parser("handoff")
     hp.add_argument("--text", default="")

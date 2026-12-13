@@ -94,16 +94,31 @@ class Outbox:
 
     # ---------------- 投递 ----------------
     def pending(self, limit: int = 10) -> list[dict]:
+        """待投递的消息。
+
+        ⚠️ **必须包含 `digest`**（2026-12-13 Alpha 自己发现的缺陷）：
+        超过每日上限（默认 3 条）的消息会进 `digest` 状态，
+        意思是"不立刻发，等额度"——**不是**"永远不发"。
+        之前投递器只取 `pending/retry` ⇒ digest 的消息**永久滞留**，
+        实测 10 条回复（含恒科分析、12-11 判断）全部没发出去。
+
+        ⇒ 语义：
+          · pending/retry ⇒ 立刻发
+          · digest      ⇒ 每日上限内**择机**发（按创建时间排队）
+          · urgent      ⇒ 不受每日上限限制，插队
+        """
         return [dict(r) for r in self._conn.execute(
             # retry 也要能被投递器捞起来，否则"失败重试"永远不会发生（实测发现）
-            "SELECT * FROM outbox WHERE status IN ('pending','retry') ORDER BY"
+            # digest 同样要能被捞起来（见上面的说明）
+            "SELECT * FROM outbox WHERE status IN ('pending','retry','digest') ORDER BY"
             " CASE urgency WHEN 'urgent' THEN 0 ELSE 1 END, created_at LIMIT ?", (limit,))]
 
     def mark_sent(self, oid: str, message_id: str, now: datetime | None = None) -> None:
+        # ⚠️ digest 也要能被标记为已发（它现在会被投递器捞起来）
         with self._conn:
             self._conn.execute(
                 "UPDATE outbox SET status='sent', sent_at=?, message_id=?, attempts=attempts+1"
-                " WHERE id=? AND status IN ('pending','retry')",
+                " WHERE id=? AND status IN ('pending','retry','digest')",
                 ((now or _now()).isoformat(timespec="seconds"), message_id, oid))
 
     def mark_failed(self, oid: str, error: str, *, max_attempts: int = 3) -> str:

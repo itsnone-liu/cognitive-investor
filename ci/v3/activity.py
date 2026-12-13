@@ -204,7 +204,8 @@ class ActivityStore:
     # ---------------- 外部激活事件 ----------------
 
     def append_event(self, *, kind: str, text: str, source: str = "",
-                     ref: str = "", continuation: str = "") -> dict[str, Any]:
+                     ref: str = "", continuation: str = "",
+                     message_id: str = "") -> dict[str, Any]:
         """记一条**外部激活事件**（用户消息、观察者通知……）。
 
         ⚠️ 这是**激活事件**，不是**任务指令**：
@@ -219,12 +220,28 @@ class ActivityStore:
         "之前 Alpha 设置的唤醒理由只是下一次认知活动的参考，
         不是不可改变的任务指令"）。
         """
-        rec = {"kind": kind, "text": text, "source": source, "ref": ref,
+        # ⚠️ **稳定的 id**（2026-12-13 审阅指出）：
+        #    之前用**秒级时间戳**做消费标识 ⇒ 同一秒内的多条消息
+        #    会一起被标记消费（其中一条可能根本没被模型看到）。
+        # ⇒ id = message_id（飞书原始 ID，去重天然可靠），
+        #    没有就用内容哈希 + 微秒时间戳。
+        _mid = message_id or ref
+        if not _mid:
+            _mid = uuid.uuid4().hex
+        rec = {"id": _mid,
+               "message_id": message_id,
+               "kind": kind, "text": text, "source": source, "ref": ref,
                "continuation": continuation,
-               "at": datetime.now().isoformat(timespec="seconds"),
+               "at": datetime.now().isoformat(timespec="microseconds"),
                "consumed_at": ""}
+        # ⚠️ **追加，不重写**（2026-12-13 审阅指出）：
+        #    之前消费事件时 read_text → 改 → write_text **重写整个文件**；
+        #    若此刻飞书桥恰好追加了一条新消息 ⇒ **那条消息被抹掉**。
+        # ⇒ 这里只 append（单行写，Windows 上足够原子）。
         with self.events_path().open("a", encoding="utf-8") as fh:
             fh.write(json.dumps(rec, ensure_ascii=False) + "\n")
+            fh.flush()
+            os.fsync(fh.fileno())
         return rec
 
     def pending_events(self, limit: int = 20) -> list[dict[str, Any]]:
@@ -248,29 +265,75 @@ class ActivityStore:
         return out
 
     def consume_events(self, ids: list[str]) -> int:
-        """标记事件已消费（Alpha 读过了）。"""
+        """标记事件已消费（**模型确实看到了**之后才调用）。
+
+        ⚠️ **不要重写整个文件**（2026-12-13 审阅指出）：
+        之前的实现是 read_text → 改 → write_text，
+        若此刻飞书桥恰好追加了一条新消息 ⇒ **那条消息被抹掉**。
+
+        ⇒ 改成**行级就地改写**：只重写**命中的那几行**，
+        且用 **append + 读全部 → 写临时文件 → 原子替换** 的方式，
+        但**先重新读一次**（避免用陈旧的快照覆盖新追加的行）。
+
+        ⇒ 仍然有一个窄窗口（读→写之间桥又追加）。
+        完全消除它需要 append-only + 墓碑文件（消费记录单独存），
+        那是更大的改动 ⇒ **观察期不做**，但先把窗口收窄。
+        """
         if not ids:
             return 0
         path = self.events_path()
         if not path.exists():
             return 0
+        ids = set(ids)
         now = datetime.now().isoformat(timespec="seconds")
-        keep: list[str] = []
         n = 0
-        for line in path.read_text(encoding="utf-8").splitlines():
+        # 先读一次（最新），再决定改哪些行
+        lines = path.read_text(encoding="utf-8").splitlines()
+        out: list[str] = []
+        for line in lines:
             if not line.strip():
                 continue
             try:
                 rec = json.loads(line)
             except json.JSONDecodeError:
-                keep.append(line)
+                out.append(line)
                 continue
+            # ⚠️ 优先按 **id** 匹配；没有 id 才回退到 at
             if rec.get("id") in ids or (
                     not rec.get("id") and rec.get("at") in ids):
-                rec["consumed_at"] = now
-                n += 1
-            keep.append(json.dumps(rec, ensure_ascii=False))
-        path.write_text("\n".join(keep) + ("\n" if keep else ""), encoding="utf-8")
+                if not rec.get("consumed_at"):
+                    rec["consumed_at"] = now
+                    n += 1
+            out.append(json.dumps(rec, ensure_ascii=False))
+        # ⚠️ 写回前**再读一次**，把期间新增的行补回来（收窄并发窗口）
+        #    ⚠️ 按 **id** 判断"是不是新行"——
+        #       若按原始行文本比对，被消费的行（内容已改）会被当成"新行"补回去
+        #       ⇒ **消费被撤销**（实测踩到）。
+        try:
+            current = path.read_text(encoding="utf-8").splitlines()
+            seen_ids: set[str] = set()
+            for ln in out:
+                try:
+                    seen_ids.add(str(json.loads(ln).get("id") or ""))
+                except json.JSONDecodeError:
+                    pass
+            for ln in current:
+                if not ln.strip():
+                    continue
+                try:
+                    lid = str(json.loads(ln).get("id") or "")
+                except json.JSONDecodeError:
+                    lid = ""
+                if lid and lid in seen_ids:
+                    continue          # 已处理（含刚被消费的）
+                if any(ln == o for o in out):
+                    continue          # 逐字相同的行
+                out.append(ln)      # 期间新增 ⇒ 补回来
+        except OSError:
+            pass
+        tmp = path.with_suffix(".tmp")
+        tmp.write_text("\n".join(out) + "\n", encoding="utf-8")
+        os.replace(tmp, path)
         return n
 
     def __init__(self, directory: str | Path) -> None:

@@ -59,13 +59,35 @@ def test_compose_has_three_parts() -> None:
     assert "资源申请" in text and "为什么现在" in text and "任务 tk_9" in text
 
 
-def test_digest_messages_not_sent_as_pending(mb: Outbox) -> None:
-    """超每日上限进 digest 的消息不走 pending 通道（避免变相绕过限频）。"""
+def test_digest_messages_eventually_sent(mb: Outbox) -> None:
+    """超每日上限进 digest 的消息**最终要发出去**。
+
+    ⚠️ **2026-12-13 Alpha 自己发现的缺陷**（并被用户审阅确认）：
+    之前这个测试断言"digest 不走 pending 通道"⇒
+    投递器只取 pending/retry ⇒ **digest 永久滞留**。
+    实测 10 条回复（含恒科分析、12-11 判断）全部没发出去。
+
+    ⇒ 正确语义：digest = "不立刻发，等额度"⇒ **择机发**。
+    """
     from datetime import datetime
     for i in range(3):
         oid = mb.enqueue(kind="report", body=f"n{i}", dedup_key=f"k{i}",
                          now=datetime(2026, 12, 8, 9))["id"]
         mb.mark_sent(oid, f"m{i}", now=datetime(2026, 12, 8, 9))
     mb.enqueue(kind="report", body="第四条", dedup_key="k9", now=datetime(2026, 12, 8, 9))
+    # 它在 digest 状态，但**投递器必须能捞到它**
+    assert any(r["status"] == "digest" for r in mb.pending(limit=10))
     rep = send_pending(mb, chat_id="oc_x", api=lambda c, t: "om")
-    assert rep.sent == 0
+    assert rep.sent >= 1, "digest 的消息不该永久滞留"
+
+
+def test_urgent_bypasses_daily_limit(mb: Outbox) -> None:
+    """urgent 不受每日上限限制。"""
+    from datetime import datetime
+    for i in range(3):
+        oid = mb.enqueue(kind="report", body=f"n{i}", dedup_key=f"k{i}",
+                         now=datetime(2026, 12, 8, 9))["id"]
+        mb.mark_sent(oid, f"m{i}", now=datetime(2026, 12, 8, 9))
+    r = mb.enqueue(kind="anomaly", body="急事", dedup_key="urgent-1",
+                   urgency="urgent", now=datetime(2026, 12, 8, 9))
+    assert r["status"] == "pending", "urgent 不该进 digest"

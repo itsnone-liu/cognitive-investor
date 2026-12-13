@@ -48,7 +48,9 @@ def test_consumed_event_does_not_wake_again(tmp_path: Path) -> None:
     store.append_event(kind="user_message", text="t", source="feishu")
     pending = store.pending_events()
     assert len(pending) == 1
-    store.consume_events([pending[0]["at"]])
+    # ⚠️ 用**稳定 id**（不是秒级时间戳）——
+    #    同一秒内的多条消息不能一起被消费。
+    store.consume_events([pending[0]["id"]])
     assert store.pending_events() == []
 
 

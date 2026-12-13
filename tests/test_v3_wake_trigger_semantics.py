@@ -55,7 +55,7 @@ def test_consume_events_clears_pending(tmp_path: Path) -> None:
     store.append_event(kind="user_message", text="hi")
     pending = store.pending_events()
     assert len(pending) == 1
-    store.consume_events([pending[0]["at"]])
+    store.consume_events([pending[0]["id"]])
     assert store.pending_events() == []
 
 
@@ -71,5 +71,21 @@ def test_intent_and_event_coexist(tmp_path: Path) -> None:
     d = RunController(store).decide()
     assert d["reason"] == "external_event"
     # 消费事件后，意图还在（预约没被吃掉）
-    store.consume_events([store.pending_events()[0]["at"]])
+    store.consume_events([store.pending_events()[0]["id"]])
     assert store.load_wake() is not None
+
+
+def test_same_second_messages_are_distinguished(tmp_path: Path) -> None:
+    """⚠️ 同一秒内的多条消息**不能**一起被消费（2026-12-13 审阅指出）。
+
+    之前用秒级时间戳做标识 ⇒ 同秒多消息会一起标记消费，
+    其中一条可能根本没被模型看到。
+    """
+    store = ActivityStore(tmp_path)
+    a = store.append_event(kind="user_message", text="first")
+    b = store.append_event(kind="user_message", text="second")
+    assert a["id"] != b["id"]
+    store.consume_events([a["id"]])
+    left = store.pending_events()
+    assert len(left) == 1
+    assert left[0]["text"] == "second"

@@ -386,24 +386,28 @@ def main(argv: list[str] | None = None) -> int:
         print(json.dumps({"dry_run": True}, ensure_ascii=False))
         return 0
 
-    # ── 2.0 消费触发源（一次性）─────────────────────────
-    #    ⚠️ **2026-12-13 Alpha 自己发现的三个缺陷之一**：
-    #    事件从不被消费 ⇒ 同一条消息会让检查器每 5 分钟起一次新 Run，
-    #    直到预算耗尽。⇒ 这里消费掉**触发本次唤醒的那个事件**。
+    # ── 2.0 记录待消费的事件（**先不消费**）─────────────────
+    #    ⚠️ **顺序是 P0**（2026-12-13 审阅指出，用户已独立核对源码）：
+    #    接收消息 → 唤醒 Alpha → **正文进入上下文** → 确认交付 → 标记消费。
+    #    之前是"启动模型之前就标记消费" ⇒
+    #    Runtime 认为消息已交付，但 goal-inject 只注入**未消费**的事件
+    #    ⇒ **模型可能根本没看到那条消息**。
+    #    ⇒ 消费必须**推迟到回合成功之后**（见 §3）；
+    #    回合失败 ⇒ 消息保留，下一轮还在。
     #
-    #    ⚠️ **不能无条件清 next_wake.json**（Alpha 发现的第三个缺陷）：
+    #    ⚠️ **也不能无条件清 next_wake.json**（Alpha 发现的第三个缺陷）：
     #    唤醒意图是 Alpha 自己排的**下一次**预约；
-    #    本次唤醒是**事件**触发的（不是它排的时间到了）
-    #    ⇒ 预约必须保留，否则 Alpha 排好的周一 16:30 会被吃掉。
+    #    事件触发的唤醒**保留**预约。
     #    ⇒ 只有"确实是意图到期触发的唤醒"才消费意图。
-    _consumed_event_ids: list[str] = []
+    _pending_event_ids: list[str] = []
     try:
         _ctl2 = RunController(ActivityStore(args.activity_dir))
         _events2 = _ctl2.store.pending_events()
         if _events2:
-            _consumed_event_ids = [str(e.get("at") or "") for e in _events2]
-            _ctl2.store.consume_events(_consumed_event_ids)
-            print(json.dumps({"events_consumed": len(_consumed_event_ids)},
+            # ⚠️ 用**稳定 id**（飞书 message_id / uuid），不是秒级时间戳
+            _pending_event_ids = [str(e.get("id") or e.get("at") or "")
+                                  for e in _events2]
+            print(json.dumps({"events_pending_delivery": len(_pending_event_ids)},
                              ensure_ascii=False), file=sys.stderr)
         if _wake_intent_due:
             _int2 = _ctl2.store.load_wake()
@@ -520,6 +524,24 @@ def main(argv: list[str] | None = None) -> int:
         # ⚠️ 无论回合成功失败都要放锁——否则下一次唤醒会被自己的残留锁挡住。
         #    用 token 放（take_over 保留了 token）。
         gate.release(token)
+
+    # ── 2.5 确认交付 ⇒ 标记事件已消费 ─────────────────────
+    #    ⚠️ **只有回合成功（rc=0）才消费**：
+    #    回合失败 ⇒ 消息**保留**，下一轮还能看到（不丢用户的话）。
+    #    ⇒ 这就是"接续 → 入上下文 → 确认 → 消费"里的最后一步。
+    _round_ok = (result.get("rc") == 0)
+    if _pending_event_ids:
+        try:
+            _ctl3 = RunController(ActivityStore(args.activity_dir))
+            _n3 = _ctl3.store.consume_events(_pending_event_ids) if _round_ok else 0
+            print(json.dumps({
+                "events_consumed": _n3,
+                "events_kept": 0 if _round_ok else len(_pending_event_ids),
+                "round_ok": _round_ok,
+            }, ensure_ascii=False), file=sys.stderr)
+        except Exception as exc:                # noqa: BLE001
+            print(json.dumps({"event_consume_error": str(exc)},
+                             ensure_ascii=False), file=sys.stderr)
 
     # ── 3. 落 Run 状态（Run 身份 + 本次用的 Session）──────────
     # ⚠️ **Run 跨 Session**：Session 换了，但 Run 还在
