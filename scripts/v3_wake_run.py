@@ -381,6 +381,23 @@ def main(argv: list[str] | None = None) -> int:
         print(json.dumps({"dry_run": True}, ensure_ascii=False))
         return 0
 
+    # ── 2.0 消费唤醒意图（一次性）─────────────────────────
+    #    意图是"下一次醒来"的预约，不是常驻开关。
+    #    消费掉 ⇒ 同一份意图不会在下一个周期再触发一次
+    #    （否则 Alpha 安排一次休息，结果被反复叫醒）。
+    #    ⇒ Alpha 想继续休息，重新写一份就行。
+    #    ⚠️ 必须在 dry_run **之后**——干跑不该真的把预约吃掉。
+    try:
+        _ctl2 = RunController(ActivityStore(args.activity_dir))
+        _int2 = _ctl2.store.load_wake()
+        if _int2 is not None and _int2.is_valid():
+            _ctl2.store.clear_wake()
+            print(json.dumps({"wake_intent_consumed": _int2.to_dict()},
+                             ensure_ascii=False), file=sys.stderr)
+    except Exception as exc:                    # noqa: BLE001
+        print(json.dumps({"wake_consume_error": str(exc)},
+                         ensure_ascii=False), file=sys.stderr)
+
     # ── 2. 起一次 alpha 回合 ────────────────────────────────
     # ⚠️⚠️ 先**接管**预约锁：把持有者从"刚做完 check、马上要退出的进程"
     #    换成"真正在跑回合的这个进程"。
@@ -402,23 +419,48 @@ def main(argv: list[str] | None = None) -> int:
 
     dsh_bin = args.dsh_bin or "dsh"
     cmd = [dsh_bin, "--profile", args.profile]
-    # ── Session 归属：继续当前 Session，还是开新的？────────────
+    # ── Run / Session 归属：继续、开新的、还是结束？────────────
     # ⚠️ 由 **Alpha 的唤醒意图**（continuation）决定，不是程序定的：
-    #    "continue" → 接着上次的上下文（同一个 Session）
-    #    "new_session" / "end" → 开新 Session（交接信息从 checkpoint.md 取）
+    #    "continue"     → 接着上次的上下文（同一个 Session，同一个 Run）
+    #    "new_session"  → 同一个 Run，换个 Session（交接信息从 checkpoint.md 取）
+    #    "end"          → **结束这个 Run**，下次是**独立的新 Run**（空工作集）
     session_id = ""
     continuation = "end"
+    run_id = run_state.run_id if run_state is not None else ""
     try:
         from ci.v3.activity import ActivityStore as _AS
         _st = _AS(args.activity_dir)
         _wake = _st.load_wake()
         if _wake is not None:
             continuation = _wake.continuation or "end"
-        if run_state is not None and run_state.session_id:
-            if continuation == "continue":
-                session_id = run_state.session_id
+        if continuation == "continue" and run_state is not None:
+            session_id = run_state.session_id or ""
+        if continuation == "end":
+            # ⚠️ **end = 结束旧 Run** ⇒ 新 Run（新的 run_id），
+            #    工作集随之清空（激活作用域是 run_id ⇒ 天然清空）。
+            run_id = ""
     except Exception as exc:                    # noqa: BLE001
         print(json.dumps({"session_error": str(exc)},
+                         ensure_ascii=False), file=sys.stderr)
+    if not run_id:
+        run_id = f"run_{datetime.now().strftime('%Y%m%d-%H%M%S')}"
+    # ⚠️ **Run 身份必须在活动开始前就落盘**（用户 2026-12-12 指出）：
+    #    之前是"回合结束后才写" ⇒ 回合中途被杀 ⇒ run.json 还是旧的
+    #    ⇒ 下次醒来认不出这个 Run 属于谁。
+    try:
+        from ci.v3.activity import ActivityStore as _AS3, RunState as _RS3
+        _st3 = _AS3(args.activity_dir)
+        _prev3 = _st3.load_run()
+        _st3.save_run(_RS3(
+            run_id=run_id,
+            status="active",
+            session_id=session_id,
+            started_at=(_prev3.started_at if _prev3 and _prev3.run_id == run_id else ""),
+            last_wake_at=datetime.now().isoformat(timespec="seconds"),
+            continuation=continuation,
+        ))
+    except Exception as exc:                    # noqa: BLE001
+        print(json.dumps({"run_prewrite_error": str(exc)},
                          ensure_ascii=False), file=sys.stderr)
     if session_id:
         cmd += ["--session-id", session_id]
@@ -455,7 +497,10 @@ def main(argv: list[str] | None = None) -> int:
         from ci.v3.activity import ActivityStore as _AS2, RunState as _RS
         _st2 = _AS2(args.activity_dir)
         _prev = _st2.load_run()
-        _run_id = (_prev.run_id if _prev else "") or ("run_" + datetime.now().strftime("%Y%m%d-%H%M%S"))
+        # ⚠️ **用上面算出来的 run_id**（end ⇒ 新 Run），
+        #    不要在这里又从 _prev 取一次——那会把"结束旧 Run"抹掉。
+        _run_id = run_id or (_prev.run_id if _prev else "") or (
+            "run_" + datetime.now().strftime("%Y%m%d-%H%M%S"))
         # ⚠️ **Session id 要从 DSH 实际生成的会话里取**——
         #    我们没传 --session-id 时是 DSH 自己铸的（session-<uuid>），
         #    Runtime 事先不知道。

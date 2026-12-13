@@ -56,6 +56,22 @@ def _cmd_status(args, store) -> int:
     })
 
 
+def _cmd_end(args, store) -> int:
+    """结束本次活动（本次 Run 到此为止）。
+
+    ⚠️ **不是**"取消睡眠"——是"这次活动到此结束"。
+    ⇒ 下次醒来是**新的 Run**（新的 run_id ⇒ 工作集为空）。
+    ⇒ 和 `wake-now` 的区别：wake-now 是"立刻继续"，end 是"这段结束了"。
+    """
+    intent = store.load_wake()
+    store.save_run(RunState(run_id="", status="ended",
+                            note="ended by alpha"))
+    out = {"ok": True, "ended": True,
+           "previous_wake": intent.to_dict() if intent is not None else None}
+    print(json.dumps(out, ensure_ascii=False))
+    return 0
+
+
 def _cmd_handoff(args, store) -> int:
     text = args.text
     if args.file:
@@ -76,6 +92,7 @@ def main(argv: list[str] | None = None) -> int:
 
     sub.add_parser("wake-now")
     sub.add_parser("status")
+    sub.add_parser("end")
 
     hp = sub.add_parser("handoff")
     hp.add_argument("--text", default="")
@@ -88,6 +105,7 @@ def main(argv: list[str] | None = None) -> int:
         "wake-now": _cmd_wake_now,
         "status": _cmd_status,
         "handoff": _cmd_handoff,
+        "end": _cmd_end,
     }
     return handlers[args.cmd](args, store)
 
