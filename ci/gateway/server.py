@@ -70,6 +70,7 @@ class Handler(BaseHTTPRequestHandler):
                 "now": datetime.now().isoformat(timespec="seconds"),
                 "market": tdx.dataset_freshness(),
                 "capital_data_through": capobs.latest_available_through(),
+                "capital_core_metric_dates": capobs.core_metric_dates(),
             }
 
         if path == "/market/freshness":
