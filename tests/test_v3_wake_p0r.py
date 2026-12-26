@@ -133,3 +133,27 @@ def test_checkpoint_binding_across_runs(tmp_path):
     assert h["status"] == "other_run"
     assert h["meta_run_id"] == "run_A"
     assert h["meta_session_id"] == "sA"
+
+
+def test_session_log_records_goal_links(tmp_path):
+    """P1-B-R：session_log 里记 Run 激活的目标 id（稳定引用，不复制正文）。"""
+    from ci.v3.activity import ActivityStore, RunState, WakeIntent
+    _setup(tmp_path)
+    from ci.v3.goals import GoalStore
+    gs = GoalStore(tmp_path / "goals.db", root_goal={"id": "improve_long_term_net_return",
+                                                     "metric": "net_NAV_CAGR"})
+    gid = gs.propose(title="方向一", desired_state="d", why_contributes="w", cognition_refs=[],
+                     falsifier_or_retire="f", evidence_basis="model_knowledge", evidence_note="n")
+    gs.activate(gid, scope="run_X", reason="focus")
+    fake = tmp_path / "fake_dsh.sh"
+    fake.write_text('#!/bin/sh\necho \'{"type":"session","sessionId":"session-g1"}\'\n')
+    fake.chmod(fake.stat().st_mode | stat.S_IEXEC)
+    st = ActivityStore(tmp_path / "activity")
+    st.save_run(RunState(run_id="run_X", session_id="session-g1", status="active",
+                         last_wake_at=_iso(-60)))
+    st.upsert_intent(WakeIntent.make(wake_at=_iso(-1), reason="继续", continuation="continue",
+                                     run_id="run_X", kind="research"))
+    p = _run(tmp_path, fake)
+    assert p.returncode == 0, p.stderr
+    rows = st.load_sessions(run_id="run_X")
+    assert rows and rows[-1]["goals"] == [gid]

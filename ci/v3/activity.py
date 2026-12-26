@@ -476,7 +476,8 @@ class ActivityStore:
     def record_session(self, *, run_id: str, session_id: str,
                        previous_session: str = "", continuation: str = "",
                        source: str = "", rc: Any = None, status: str = "ended",
-                       model: str = "", note: str = "") -> dict[str, Any]:
+                       model: str = "", note: str = "",
+                       goals: list[str] | None = None) -> dict[str, Any]:
         rec = {
             "at": datetime.now().isoformat(timespec="seconds"),
             "run_id": run_id or "",
@@ -488,6 +489,8 @@ class ActivityStore:
             "status": status,
             "model": model or "",
             "note": note or "",
+            # P1-B-R：Run/Session ↔ 目标 的稳定引用（只存 id，不复制目标正文）
+            "goals": list(goals or []),
         }
         # 可选字段：能识别出模型时（profile 配置 / 调用侧给）记下来；
         # 读不到就写空串——不把 unknown 伪造成具体模型。

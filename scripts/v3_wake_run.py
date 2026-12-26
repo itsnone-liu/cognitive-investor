@@ -878,10 +878,24 @@ def main(argv: list[str] | None = None) -> int:
         if (_sid and _prev_session_id and _sid != _prev_session_id
                 and _this_run and _this_run == _prev_run_id):
             _prev_s = _prev_session_id
+        _goal_ids: list[str] = []
+        try:
+            import sqlite3 as _sq
+            _gdb = Path(args.goals_db) if getattr(args, "goals_db", "") else None
+            if _gdb and _gdb.exists() and _this_run:
+                _gc = _sq.connect(f"file:{_gdb}?mode=ro", uri=True)
+                try:
+                    _goal_ids = [str(r[0]) for r in _gc.execute(
+                        "SELECT goal_id FROM goal_activation WHERE scope=? ORDER BY at",
+                        (_this_run,)).fetchall()]
+                finally:
+                    _gc.close()
+        except Exception:                     # noqa: BLE001
+            _goal_ids = []
         _st5.record_session(
             run_id=_this_run, session_id=_sid, previous_session=_prev_s,
             continuation=continuation, source=_sid_src, rc=result.get("rc"),
-            status=_status,
+            status=_status, goals=_goal_ids,
         )
     except Exception as exc:                    # noqa: BLE001
         print(json.dumps({"session_log_error": str(exc)},

@@ -189,6 +189,33 @@ def _cmd_sessions(args, store) -> int:
     return _out({"ok": True, "count": len(rows), "sessions": rows})
 
 
+def _cmd_links(args, store) -> int:
+    """Session ↔ 认知 的反向引用（P1-B-R）。
+
+    只读 DSH_LEARNING_DB（没设就 unavailable），按 evidence_refs 里是否出现
+    该 session id 找 cognition id 列表。不写库、不复制正文；读不到就明说。
+    """
+    sid = str(args.session or "")
+    out: dict = {"ok": True, "session": sid, "available": False, "cognitions": []}
+    db = os.environ.get("DSH_LEARNING_DB", "")
+    if not db or not sid:
+        return _out(out)
+    try:
+        import sqlite3
+        c = sqlite3.connect(f"file:{db}?mode=ro", uri=True)
+        try:
+            rows = c.execute(
+                "SELECT id, kind, status FROM cognition WHERE evidence_refs LIKE ? LIMIT 50",
+                (f"%{sid}%",)).fetchall()
+        finally:
+            c.close()
+        out.update({"available": True,
+                    "cognitions": [{"id": r[0], "kind": r[1], "status": r[2]} for r in rows]})
+    except Exception as exc:                     # noqa: BLE001
+        out["error"] = str(exc)
+    return _out(out)
+
+
 def _cmd_checkpoint_check(args, store) -> int:
     """检查点健康（E10）：missing / empty / unreadable / changed / ok。"""
     run = store.load_run()
@@ -229,6 +256,8 @@ def main(argv: list[str] | None = None) -> int:
     ss.add_argument("--run-id", default="")
     ss.add_argument("--limit", type=int, default=50)
     sub.add_parser("checkpoint-check")
+    lk = sub.add_parser("links")
+    lk.add_argument("--session", default="", help="按 session id 找引用它的认知（只读）")
 
     sub.add_parser("events")
 
@@ -266,6 +295,7 @@ def main(argv: list[str] | None = None) -> int:
         "say": _cmd_say,
         "sessions": _cmd_sessions,
         "checkpoint-check": _cmd_checkpoint_check,
+        "links": _cmd_links,
     }
     return handlers[args.cmd](args, store)
 
