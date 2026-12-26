@@ -148,3 +148,36 @@ def test_status_reads_context_from_projcache(tmp_path, monkeypatch):
     assert ctx["surface_tokens"] == 1234 and ctx["context_window"] == 1000000
     # 没有该 session 的缓存 ⇒ available False（不编造）
     assert _context_from_projcache("session-unknown")["available"] is False
+
+
+def test_context_fallback_from_session_log_when_projcache_missing(tmp_path, monkeypatch):
+    """P1-C 修正：回合初 projcache 还没写 ⇒ 从 DSH 会话日志最近一步 usage 估算。
+    surface_tokens = inputTokens + cacheReadTokens（DSH 的 inputTokens 只算未缓存部分）。
+    """
+    import json as _json
+    try:
+        import zstandard  # noqa: F401
+    except Exception:
+        import pytest
+        pytest.skip("zstandard unavailable")
+    import zstandard as zstd
+    monkeypatch.setenv("DSH_HOME", str(tmp_path))
+    d = tmp_path / "sessions" / "--x--" / "session-log-1"
+    d.mkdir(parents=True)
+    lines = [
+        _json.dumps({"type": "request/context", "data": {"contextWindow": 128000}}),
+        _json.dumps({"type": "assistant/message", "data": {"turn": 1, "usage": {
+            "inputTokens": 3734, "cacheReadTokens": 6144, "outputTokens": 1162}}}),
+        _json.dumps({"type": "assistant/message", "data": {"turn": 1, "usage": {
+            "inputTokens": 584, "cacheReadTokens": 10752, "outputTokens": 23}}}),
+    ]
+    with open(d / "session.v4.jsonl.zstd", "wb") as fh:
+        fh.write(zstd.ZstdCompressor().compress(("\n".join(lines) + "\n").encode("utf-8")))
+    from ci.v3.activity_cli import _context_from_projcache
+    ctx = _context_from_projcache("session-log-1")
+    assert ctx["available"] is True
+    assert ctx["surface_tokens"] == 584 + 10752
+    assert ctx["context_window"] == 128000
+    assert ctx["source"] == "session_log"
+    # 两个来源都没有 ⇒ 仍然 available False（不编造）
+    assert _context_from_projcache("session-none")["available"] is False

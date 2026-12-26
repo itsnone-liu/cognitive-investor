@@ -71,6 +71,21 @@ def _context_from_projcache(session_id: str) -> dict:
     try:
         data = json.loads(p.read_text(encoding="utf-8"))
     except (OSError, ValueError):
+        data = None
+    if data is None:
+        # projcache 还没有这个 session（回合刚起）⇒ 试会话日志回退
+        try:
+            det = _context_from_session_log(home, session_id)
+            if det and det.get("last_input_tokens"):
+                out.update({"available": True,
+                            "surface_tokens": det["last_input_tokens"],
+                            "surface_tokens_kind": "last_step_input_tokens(估计)",
+                            "context_window": det.get("context_window"),
+                            "last_turn": det.get("last_turn"),
+                            "source": "session_log",
+                            "note": "projcache 未就绪；数值来自会话日志最近一步 usage"})
+        except Exception:                        # noqa: BLE001
+            pass
         return out
     rows = ((data or {}).get("record") or {}).get("rows") or {}
     cp = ((rows.get("contextPressure") or {}).get("val") or {})
@@ -86,6 +101,74 @@ def _context_from_projcache(session_id: str) -> dict:
         "source": "session_projcache",
         "note": "DSH 派生缓存的当前值；不保证是刚写入的精确值",
     })
+    # P1-C 修正（2026-12-27）：回合**第一步**时 projcache 还没写（surface_tokens=0 /
+    # context_window=null）。回退读 DSH 会话日志的最后一条 assistant/message 的
+    # usage（inputTokens 是上一步请求的输入量 ⇒ 现上下文规模的上界估计）与
+    # request/context 的 contextWindow。读不到就保持原值——不编造。
+    try:
+        if not out.get("context_window") or not out.get("surface_tokens"):
+            det = _context_from_session_log(home, session_id)
+            if det:
+                if not out.get("context_window") and det.get("context_window"):
+                    out["context_window"] = det["context_window"]
+                if not out.get("surface_tokens") and det.get("last_input_tokens"):
+                    out["surface_tokens"] = det["last_input_tokens"]
+                    out["surface_tokens_kind"] = "last_step_input_tokens(估计)"
+                if not out.get("last_turn") and det.get("last_turn"):
+                    out["last_turn"] = det["last_turn"]
+                out["source"] = "session_projcache+session_log"
+                out["note"] = "projcache 尚未更新；surface_tokens 用最近一步的 inputTokens 估计"
+    except Exception:                           # noqa: BLE001
+        pass
+    return out
+
+
+def _context_from_session_log(home: str, session_id: str) -> dict:
+    """从 DSH 会话日志（zstd jsonl）取最近一步 usage 与上下文窗口。
+
+    代价：解压一个会话文件（可能几 MB）；只在 projcache 未就绪（回合初）时走。
+    找不到文件/读不了 ⇒ 返回 {}（不猜）。
+    """
+    import glob as _glob
+    base = Path(home) / "sessions"
+    if not base.is_dir():
+        return {}
+    hits = _glob.glob(str(base / "*" / session_id / "session.v4.jsonl.zstd"))
+    if not hits:
+        return {}
+    try:
+        import zstandard as _zstd
+    except Exception:                          # noqa: BLE001
+        return {}
+    try:
+        with open(hits[0], "rb") as fh:
+            dctx = _zstd.ZstdDecompressor()
+            with dctx.stream_reader(fh) as rdr:
+                text = rdr.read().decode("utf-8", "replace")
+    except Exception:                          # noqa: BLE001
+        return {}
+    out: dict = {}
+    for line in text.splitlines():
+        line = line.strip()
+        if not line.startswith("{"):
+            continue
+        try:
+            o = json.loads(line)
+        except ValueError:
+            continue
+        t = o.get("type")
+        if t == "request/context":
+            d = o.get("data") or {}
+            if d.get("contextWindow"):
+                out["context_window"] = d["contextWindow"]
+        elif t == "assistant/message":
+            u = (o.get("data") or {}).get("usage") or {}
+            if u.get("inputTokens"):
+                # DSH 的 usage.inputTokens 是**未缓存**输入；上下文规模 ≈
+                # inputTokens + cacheReadTokens（+ 本步输出）。
+                out["last_input_tokens"] = (int(u.get("inputTokens") or 0)
+                                            + int(u.get("cacheReadTokens") or 0))
+                out["last_turn"] = (o.get("data") or {}).get("turn")
     return out
 
 
