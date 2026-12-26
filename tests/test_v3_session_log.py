@@ -125,3 +125,26 @@ def test_wake_run_new_run_does_not_link_old_session(tmp_path):
     assert len(rows) == 1
     assert rows[0]["previous_session"] == ""
     assert rows[0]["run_id"] != "run_old"
+
+
+def test_status_reads_context_from_projcache(tmp_path, monkeypatch):
+    """P1-C 状态感知：activity status 从 DSH projcache 读上下文/token（读不到不猜）。"""
+    import json as _json
+    from ci.v3.activity import ActivityStore, RunState
+    monkeypatch.setenv("CI_ACTIVITY_DIR", str(tmp_path))
+    monkeypatch.setenv("DSH_HOME", str(tmp_path))
+    st = ActivityStore(tmp_path)
+    st.save_run(RunState(run_id="r1", session_id="session-x"))
+    d = tmp_path / "storages" / "session_projcache" / "sessions"
+    d.mkdir(parents=True)
+    (d / "session-x.json").write_text(_json.dumps({"version": 7, "record": {"rows": {
+        "contextPressure": {"val": {"surfaceTokens": 1234, "contextWindow": 1000000, "pressureTokens": 1500}},
+        "tokenUsage": {"val": {"totals": {"outputTokens": 10}}},
+        "turnBoundary": {"val": {"lastTurn": 5}},
+    }}}), encoding="utf-8")
+    from ci.v3.activity_cli import _context_from_projcache
+    ctx = _context_from_projcache("session-x")
+    assert ctx["available"] is True
+    assert ctx["surface_tokens"] == 1234 and ctx["context_window"] == 1000000
+    # 没有该 session 的缓存 ⇒ available False（不编造）
+    assert _context_from_projcache("session-unknown")["available"] is False

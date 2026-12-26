@@ -55,14 +55,50 @@ def _cmd_wake_now(args, store) -> int:
     return _out({"ok": True, "cancelled": len(rows), "global_cancelled": True})
 
 
+def _context_from_projcache(session_id: str) -> dict:
+    """读 DSH 的会话投影缓存（session_projcache）里的上下文/用量指标（P1-C 状态感知）。
+
+    来源：`DSH_HOME/storages/session_projcache/sessions/<session_id>.json`
+    （DSH 自己写的派生缓存，version 7）。取 contextPressure.surfaceTokens /
+    contextWindow / pressureTokens、tokenUsage.totals、last turn。
+    读不到 ⇒ available=False（**不猜**：不拿字符数冒充 token）。
+    """
+    out: dict = {"available": False, "session_id": session_id}
+    home = os.environ.get("DSH_HOME", "")
+    if not home or not session_id:
+        return out
+    p = Path(home) / "storages" / "session_projcache" / "sessions" / f"{session_id}.json"
+    try:
+        data = json.loads(p.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return out
+    rows = ((data or {}).get("record") or {}).get("rows") or {}
+    cp = ((rows.get("contextPressure") or {}).get("val") or {})
+    tu = ((rows.get("tokenUsage") or {}).get("val") or {})
+    tb = ((rows.get("turnBoundary") or {}).get("val") or {})
+    out.update({
+        "available": True,
+        "surface_tokens": cp.get("surfaceTokens"),
+        "context_window": cp.get("contextWindow"),
+        "pressure_tokens": cp.get("pressureTokens"),
+        "token_usage_totals": tu.get("totals"),
+        "last_turn": tb.get("lastTurn"),
+        "source": "session_projcache",
+        "note": "DSH 派生缓存的当前值；不保证是刚写入的精确值",
+    })
+    return out
+
+
 def _cmd_status(args, store) -> int:
     run = store.load_run()
     wake = store.load_wake()
+    sid = str(getattr(run, "session_id", "") or "") if run else ""
     return _out({
         "ok": True,
         "run": run.to_dict() if run else None,
         "wake_intent": wake.to_dict() if wake else None,
         "intents": [i.to_dict() for i in store.load_intents()],
+        "context": _context_from_projcache(sid),
     })
 
 
