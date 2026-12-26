@@ -147,6 +147,17 @@ def _cmd_event(args, store) -> int:
     return 0
 
 
+def _cmd_sessions(args, store) -> int:
+    """列出 Session 历史（P1-B 最小会话网络）。"""
+    rows = store.load_sessions(run_id=args.run_id, limit=args.limit)
+    return _out({"ok": True, "count": len(rows), "sessions": rows})
+
+
+def _cmd_checkpoint_check(args, store) -> int:
+    """检查点健康（E10）：missing / empty / unreadable / changed / ok。"""
+    return _out({"ok": True, "checkpoint": store.checkpoint_health()})
+
+
 def _cmd_handoff(args, store) -> int:
     text = args.text
     if args.file:
@@ -174,6 +185,10 @@ def main(argv: list[str] | None = None) -> int:
     sub.add_parser("intents")
     sub.add_parser("status")
     sub.add_parser("end")
+    ss = sub.add_parser("sessions")
+    ss.add_argument("--run-id", default="")
+    ss.add_argument("--limit", type=int, default=50)
+    sub.add_parser("checkpoint-check")
 
     sub.add_parser("events")
 
@@ -209,6 +224,8 @@ def main(argv: list[str] | None = None) -> int:
         "event": _cmd_event,
         "events": _cmd_events,
         "say": _cmd_say,
+        "sessions": _cmd_sessions,
+        "checkpoint-check": _cmd_checkpoint_check,
     }
     return handlers[args.cmd](args, store)
 

@@ -31,6 +31,7 @@ Runtime **不审批** Alpha 选择的唤醒时间，也**不判断**它提出的
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import uuid
@@ -210,6 +211,15 @@ class ActivityStore:
     @property
     def checkpoint_path(self) -> Path:
         return self.dir / "checkpoint.md"
+
+    @property
+    def checkpoint_meta_path(self) -> Path:
+        return self.dir / "checkpoint.meta.json"
+
+    @property
+    def sessions_path(self) -> Path:
+        """Session 历史（P1-B 最小会话网络）：一行一次活动，append-only。"""
+        return self.dir / "session_log.jsonl"
 
     def events_path(self) -> Path:
         """外部激活事件（用户消息等）在 Alpha 工作空间里的落点。"""
@@ -452,7 +462,93 @@ class ActivityStore:
             self.clear_wake()
         return True
 
+    # ---------------- Session 历史（P1-B） ----------------
+    #
+    # 方案 §5.2：Session 记录 session_id、Run 归属、上一个 Session、生命周期、
+    # 交接引用。这里只追加不重写（与 activity_log.jsonl 同风格的轻量投影），
+    # 原始 transcript 仍在 DSH 会话目录里，不复制正文。
+
+    def record_session(self, *, run_id: str, session_id: str,
+                       previous_session: str = "", continuation: str = "",
+                       source: str = "", rc: Any = None, status: str = "ended",
+                       model: str = "", note: str = "") -> dict[str, Any]:
+        rec = {
+            "at": datetime.now().isoformat(timespec="seconds"),
+            "run_id": run_id or "",
+            "session_id": session_id or "",
+            "previous_session": previous_session or "",
+            "continuation": continuation or "",
+            "source": source or "",
+            "rc": rc,
+            "status": status,
+            "model": model or "",
+            "note": note or "",
+        }
+        # 可选字段：能识别出模型时（profile 配置 / 调用侧给）记下来；
+        # 读不到就写空串——不把 unknown 伪造成具体模型。
+        with self.sessions_path.open("a", encoding="utf-8") as fh:
+            fh.write(json.dumps(rec, ensure_ascii=False) + "\n")
+        return rec
+
+    def load_sessions(self, run_id: str = "", limit: int = 200) -> list[dict[str, Any]]:
+        """Session 历史（坏行跳过，不抛）。可按 run_id 过滤。"""
+        out: list[dict[str, Any]] = []
+        try:
+            lines = self.sessions_path.read_text(encoding="utf-8", errors="replace").splitlines()
+        except OSError:
+            return out
+        for line in lines:
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                row = json.loads(line)
+            except ValueError:
+                continue
+            if not isinstance(row, dict):
+                continue
+            if run_id and str(row.get("run_id") or "") != run_id:
+                continue
+            out.append(row)
+        return out[-limit:] if limit and limit > 0 else out
+
     # ---------------- 交接 ----------------
+
+    def checkpoint_health(self) -> dict[str, Any]:
+        """检查点是否可信（E10：损坏/缺失要显式识别，不伪造进度）。
+
+        checkpoint.md 是 Alpha 自己写的自由文本；这里只做**存在性与完整性**
+        判定（记录过元数据后比对 sha256）。«changed» 不等于损坏——Alpha 可能
+        在外部编辑过；只有明确读不到/空文件/元数据不一致时标出。
+        """
+        p = self.checkpoint_path
+        out: dict[str, Any] = {"present": p.exists(), "chars": 0, "sha256": "",
+                               "status": "missing", "reason": ""}
+        try:
+            text = p.read_text(encoding="utf-8") if p.exists() else ""
+        except OSError as exc:                       # noqa: BLE001
+            out["status"] = "unreadable"
+            out["reason"] = str(exc)
+            return out
+        out["chars"] = len(text)
+        out["sha256"] = hashlib.sha256(text.encode("utf-8")).hexdigest()
+        if not p.exists():
+            return out
+        if not text.strip():
+            out["status"] = "empty"
+            return out
+        try:
+            meta = json.loads(self.checkpoint_meta_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            out["status"] = "ok"            # 无元数据 ⇒ 按原文可用
+            return out
+        want = str(meta.get("sha256") or "")
+        if want and want != out["sha256"]:
+            out["status"] = "changed"
+            out["reason"] = f"元数据 sha={want[:12]} 与当前 {out['sha256'][:12]} 不一致"
+            return out
+        out["status"] = "ok"
+        return out
 
     def load_checkpoint(self) -> str:
         try:
@@ -461,7 +557,16 @@ class ActivityStore:
             return ''
 
     def save_checkpoint(self, text):
-        atomic_write(self.checkpoint_path, text or '')
+        body = text or ''
+        atomic_write(self.checkpoint_path, body)
+        try:
+            atomic_write(self.checkpoint_meta_path, json.dumps(
+                {"at": datetime.now().isoformat(timespec="seconds"),
+                 "chars": len(body),
+                 "sha256": hashlib.sha256(body.encode("utf-8")).hexdigest()},
+                ensure_ascii=False, indent=2))
+        except OSError:
+            pass
 
 
 def atomic_write(path: Path, text: str) -> None:

@@ -604,6 +604,7 @@ def main(argv: list[str] | None = None) -> int:
     except Exception as exc:                    # noqa: BLE001
         print(json.dumps({"session_error": str(exc)},
                          ensure_ascii=False), file=sys.stderr)
+    _prev_session_id = str(getattr(run_state, "session_id", "") or "") if run_state is not None else ""
     if not run_id:
         run_id = f"run_{datetime.now().strftime('%Y%m%d-%H%M%S')}"
     # ⚠️ **Run 身份必须在活动开始前就落盘**（用户 2026-12-12 指出）：
@@ -761,6 +762,31 @@ def main(argv: list[str] | None = None) -> int:
             _fh.write(json.dumps(_rec, ensure_ascii=False) + "\n")
     except Exception as exc:                    # noqa: BLE001
         print(json.dumps({"activity_log_error": str(exc)},
+                         ensure_ascii=False), file=sys.stderr)
+
+    # ── 2.9 Session 历史（P1-B 最小会话网络）──────────────────
+    #   每次活动追加一行：session_id / run_id / 上一个 Session（仅当同一 Run
+    #   换会话时非空）/ 生命周期 / 来源。原始 transcript 仍只在 DSH 会话目录，
+    #   不复制正文（方案 §5.2：不重复存放 transcript 与产物正文）。
+    try:
+        from ci.v3.activity import ActivityStore as _AS5
+        _st5 = _AS5(args.activity_dir)
+        _this_run = run_id or (_st5.load_run().run_id if _st5.load_run() else "")
+        _status = "ok" if _round_ok else ("interrupted" if result.get("timed_out") else "failed")
+        _prev_s = ""
+        _prev_run_id = str(getattr(run_state, "run_id", "") or "") if run_state is not None else ""
+        # 只有**同一个 Run 换会话**才连 previous_session（continues_from）。
+        # continuation=end ⇒ 独立新 Run：不与旧 Session 连线。
+        if (_sid and _prev_session_id and _sid != _prev_session_id
+                and _this_run and _this_run == _prev_run_id):
+            _prev_s = _prev_session_id
+        _st5.record_session(
+            run_id=_this_run, session_id=_sid, previous_session=_prev_s,
+            continuation=continuation, source=_sid_src, rc=result.get("rc"),
+            status=_status,
+        )
+    except Exception as exc:                    # noqa: BLE001
+        print(json.dumps({"session_log_error": str(exc)},
                          ensure_ascii=False), file=sys.stderr)
 
     # ── 3. 落 Run 状态（Run 身份 + 本次用的 Session）──────────
