@@ -749,7 +749,7 @@ def main(argv: list[str] | None = None) -> int:
             "session_id_source": _sid_src,
             "trigger": _trigger,
             "run_id": run_id,
-            "session_id": session_id,
+            "session_id": _sid,
             "rc": result.get("rc"),
             "elapsed_s": result.get("elapsed_s"),
             "timed_out": result.get("timed_out"),
