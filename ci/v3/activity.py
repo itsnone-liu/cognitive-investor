@@ -477,9 +477,11 @@ class ActivityStore:
                        previous_session: str = "", continuation: str = "",
                        source: str = "", rc: Any = None, status: str = "ended",
                        model: str = "", note: str = "",
-                       goals: list[str] | None = None) -> dict[str, Any]:
+                       goals: list[str] | None = None,
+                       event: str = "end") -> dict[str, Any]:
         rec = {
             "at": datetime.now().isoformat(timespec="seconds"),
+            "event": event,                 # start | end（生命周期事件，P1-B-R）
             "run_id": run_id or "",
             "session_id": session_id or "",
             "previous_session": previous_session or "",

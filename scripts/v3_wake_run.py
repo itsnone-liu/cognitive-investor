@@ -733,6 +733,18 @@ def main(argv: list[str] | None = None) -> int:
     #    只加载**白名单前缀**的键，不把整个文件塞进环境。
     if args.env_file:
         env.update(_load_env_file(args.env_file))
+    # ── Run 预写之后：记一条 start 生命周期事件（P1-B-R）──
+    try:
+        from ci.v3.activity import ActivityStore as _AS_ST
+        _AS_ST(args.activity_dir).record_session(
+            run_id=run_id, session_id=session_id,
+            continuation=continuation, source="start", status="active",
+            event="start",
+        )
+    except Exception as exc:                   # noqa: BLE001
+        print(json.dumps({"session_start_log_error": str(exc)},
+                         ensure_ascii=False), file=sys.stderr)
+
     log_path = Path(args.log or (lock_path.parent / "wake-last.log"))
     _stream_sid = {"sid": ""}
 

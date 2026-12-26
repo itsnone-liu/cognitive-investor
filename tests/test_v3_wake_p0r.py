@@ -155,5 +155,5 @@ def test_session_log_records_goal_links(tmp_path):
                                      run_id="run_X", kind="research"))
     p = _run(tmp_path, fake)
     assert p.returncode == 0, p.stderr
-    rows = st.load_sessions(run_id="run_X")
+    rows = [x for x in st.load_sessions(run_id="run_X") if x.get("event") == "end"]
     assert rows and rows[-1]["goals"] == [gid]

@@ -99,7 +99,7 @@ def test_wake_run_appends_session_log_with_previous_session(tmp_path):
                                      continuation="new_session", run_id="run_X", kind="research"))
     p = _run(tmp_path, fake)
     assert p.returncode == 0, p.stderr
-    rows = st.load_sessions(run_id="run_X")
+    rows = [x for x in st.load_sessions(run_id="run_X") if x.get("event") == "end"]
     assert len(rows) == 1
     r = rows[0]
     assert r["session_id"] == "session-new-2"
@@ -121,7 +121,7 @@ def test_wake_run_new_run_does_not_link_old_session(tmp_path):
                                      continuation="end", kind="research"))
     p = _run(tmp_path, fake)
     assert p.returncode == 0, p.stderr
-    rows = st.load_sessions()
+    rows = [x for x in st.load_sessions() if x.get("event") == "end"]
     assert len(rows) == 1
     assert rows[0]["previous_session"] == ""
     assert rows[0]["run_id"] != "run_old"
