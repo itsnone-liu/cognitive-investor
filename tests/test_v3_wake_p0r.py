@@ -157,3 +157,35 @@ def test_session_log_records_goal_links(tmp_path):
     assert p.returncode == 0, p.stderr
     rows = [x for x in st.load_sessions(run_id="run_X") if x.get("event") == "end"]
     assert rows and rows[-1]["goals"] == [gid]
+
+
+def test_mid_round_status_reports_context(tmp_path):
+    """P1-C0：回合进行中 activity_status 就能拿到 context（session 已流式写入 +
+    projcache 已有该 session 的上下文指标）。"""
+    _setup(tmp_path)
+    fake = tmp_path / "fake_dsh.sh"
+    fake.write_text(
+        '#!/bin/sh\n'
+        'echo \'{"type":"session","sessionId":"session-c1"}\'\n'
+        'sleep 0.3\n'
+        'cd "' + str(REPO) + '" && CI_ACTIVITY_DIR="$ACT" DSH_HOME="$DSH" python3 -m ci.v3.activity_cli status > "$OUT"\n'
+        'sleep 0.1\n'
+    )
+    fake.chmod(fake.stat().st_mode | stat.S_IEXEC)
+    d = tmp_path / "dshhome" / "storages" / "session_projcache" / "sessions"
+    d.mkdir(parents=True)
+    (d / "session-c1.json").write_text(json.dumps({"version": 7, "record": {"rows": {
+        "contextPressure": {"val": {"surfaceTokens": 4321, "contextWindow": 1000000,
+                                    "pressureTokens": 5000}},
+        "tokenUsage": {"val": {"totals": {"outputTokens": 99}}},
+        "turnBoundary": {"val": {"lastTurn": 2}},
+    }}}), encoding="utf-8")
+    out = tmp_path / "status.json"
+    p = _run(tmp_path, fake, {"ACT": str(tmp_path / "activity"),
+                             "DSH": str(tmp_path / "dshhome"), "OUT": str(out)})
+    assert p.returncode == 0, p.stderr
+    d2 = json.loads(out.read_text())
+    ctx = d2.get("context") or {}
+    assert ctx.get("available") is True
+    assert ctx.get("surface_tokens") == 4321
+    assert ctx.get("context_window") == 1000000
