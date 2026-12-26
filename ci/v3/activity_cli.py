@@ -191,14 +191,18 @@ def _cmd_sessions(args, store) -> int:
 
 def _cmd_checkpoint_check(args, store) -> int:
     """检查点健康（E10）：missing / empty / unreadable / changed / ok。"""
-    return _out({"ok": True, "checkpoint": store.checkpoint_health()})
+    run = store.load_run()
+    return _out({"ok": True, "checkpoint": store.checkpoint_health(
+        expect_run_id=(run.run_id if run else ""))})
 
 
 def _cmd_handoff(args, store) -> int:
     text = args.text
     if args.file:
         text = Path(args.file).read_text(encoding="utf-8")
-    store.save_checkpoint(text or "")
+    run = store.load_run()
+    store.save_checkpoint(text or "", run_id=(run.run_id if run else ""),
+                          session_id=(run.session_id if run else ""))
     return _out({"ok": True, "chars": len(text or "")})
 
 

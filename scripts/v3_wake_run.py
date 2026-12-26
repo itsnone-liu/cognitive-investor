@@ -235,22 +235,80 @@ def _alpha_workspace() -> str | None:
     work = home.parent / "work"
     return str(work) if work.is_dir() else None
 
-def _run_round(cmd: list[str], *, cwd: str | None, env: dict[str, str],
-               timeout: int | None, log_path: Path) -> dict[str, Any]:
-    """跑一次 alpha 回合，输出落文件。"""
-    started = time.time()
+def _extract_session_event(line: str) -> str:
+    """从一行 stdout 里取 DSH `--json` 的 session 事件 sessionId（没有则空串）。"""
+    line = line.strip()
+    if not line.startswith("{"):
+        return ""
     try:
-        proc = subprocess.run(cmd, cwd=cwd, env=env, timeout=timeout,
-                              capture_output=True)
-        out = (proc.stdout or b"").decode("utf-8", "replace")
-        err = (proc.stderr or b"").decode("utf-8", "replace")
-        rc = proc.returncode
-        timed_out = False
-    except subprocess.TimeoutExpired as exc:
-        out = (exc.stdout or b"").decode("utf-8", "replace") if exc.stdout else ""
-        err = (exc.stderr or b"").decode("utf-8", "replace") if exc.stderr else ""
-        rc = -1
-        timed_out = True
+        obj = json.loads(line)
+    except ValueError:
+        return ""
+    if isinstance(obj, dict) and obj.get("type") == "session" and obj.get("sessionId"):
+        return str(obj["sessionId"])
+    return ""
+
+
+def _run_round(cmd: list[str], *, cwd: str | None, env: dict[str, str],
+               timeout: int | None, log_path: Path,
+               on_session: Any = None) -> dict[str, Any]:
+    """跑一次 alpha 回合，输出落文件。
+
+    P0-R（2026-12-27）：stdout 逐行读，**首行 session 事件出现时立刻回调**
+    `on_session(sessionId)` —— 回合进行中 activity_status 就能看到真实 Session
+    （之前要等回合结束才写 run.json，新会话里查状态得到空 session_id）。
+    """
+    started = time.time()
+    out_chunks: list[str] = []
+    err_chunks: list[str] = []
+    rc = -1
+    timed_out = False
+    proc = None
+    try:
+        proc = subprocess.Popen(cmd, cwd=cwd, env=env,
+                                stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                text=True, encoding="utf-8", errors="replace",
+                                bufsize=1)
+        import threading
+
+        def _drain_err():
+            try:
+                for line in proc.stderr:
+                    err_chunks.append(line)
+            except Exception:            # noqa: BLE001
+                pass
+
+        th = threading.Thread(target=_drain_err, daemon=True)
+        th.start()
+        _seen_session = False
+        for line in proc.stdout:
+            out_chunks.append(line)
+            if not _seen_session:
+                sid = _extract_session_event(line)
+                if sid:
+                    _seen_session = True
+                    if callable(on_session):
+                        try:
+                            on_session(sid)
+                        except Exception:    # noqa: BLE001
+                            pass
+        try:
+            proc.wait(timeout=timeout if timeout and timeout > 0 else None)
+            rc = proc.returncode
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            rc = -1
+            timed_out = True
+        th.join(timeout=5)
+    except Exception as exc:             # noqa: BLE001
+        err_chunks.append(f"[_run_round] {exc}\n")
+        if proc is not None and proc.poll() is None:
+            try:
+                proc.kill()
+            except Exception:            # noqa: BLE001
+                pass
+    out = "".join(out_chunks)
+    err = "".join(err_chunks)
     elapsed = time.time() - started
     try:
         log_path.parent.mkdir(parents=True, exist_ok=True)
@@ -598,6 +656,27 @@ def main(argv: list[str] | None = None) -> int:
         if continuation == "continue" and run_state is not None:
             if not _restore_run or _restore_run == run_id:
                 session_id = run_state.session_id or ""
+                if run_state is not None and not getattr(run_state, "session_id_verified", True):
+                    # 猜出来的 session id 不能成为恢复依据（P0-R）
+                    session_id = ""
+                    print(json.dumps({"session_id_unverified": "上次 session_id 来自 mtime 扫描，不用于 continue 恢复"},
+                                     ensure_ascii=False), file=sys.stderr)
+            else:
+                # 恢复到**另一个历史 Run**（多意图交错时的暂停-恢复）：
+                # 从 session_log 找该 Run 最近一次可核验的 Session。
+                try:
+                    _hist = [r for r in _st.load_sessions(run_id=_restore_run, limit=50)
+                             if r.get("session_id") and r.get("source") in ("stdout-json", "explicit")]
+                    if _hist:
+                        run_id = _restore_run
+                        session_id = str(_hist[-1]["session_id"])
+                        print(json.dumps({"run_restored": _restore_run, "session_id": session_id},
+                                         ensure_ascii=False), file=sys.stderr)
+                    else:
+                        print(json.dumps({"run_restore_unavailable": _restore_run},
+                                         ensure_ascii=False), file=sys.stderr)
+                except Exception as exc:            # noqa: BLE001
+                    print(json.dumps({"run_restore_error": str(exc)}, ensure_ascii=False), file=sys.stderr)
         if continuation == "end" or (_trigger == "root_review" and continuation == "new_session"):
             # A root-level or ended occasion does not inherit a local workset.
             run_id = ""
@@ -621,6 +700,7 @@ def main(argv: list[str] | None = None) -> int:
             started_at=(_prev3.started_at if _prev3 and _prev3.run_id == run_id else ""),
             last_wake_at=datetime.now().isoformat(timespec="seconds"),
             continuation=continuation,
+            session_id_verified=bool(session_id),
         ))
     except Exception as exc:                    # noqa: BLE001
         print(json.dumps({"run_prewrite_error": str(exc)},
@@ -654,13 +734,29 @@ def main(argv: list[str] | None = None) -> int:
     if args.env_file:
         env.update(_load_env_file(args.env_file))
     log_path = Path(args.log or (lock_path.parent / "wake-last.log"))
-    try:
-        result = _run_round(cmd, cwd=args.cwd or _alpha_workspace(), env=env,
-                            timeout=(args.timeout if args.timeout and args.timeout > 0 else None), log_path=log_path)
-    finally:
-        # ⚠️ 无论回合成功失败都要放锁——否则下一次唤醒会被自己的残留锁挡住。
-        #    用 token 放（take_over 保留了 token）。
-        gate.release(token)
+    _stream_sid = {"sid": ""}
+
+    def _on_session(sid: str) -> None:
+        """DSH 首行 session 事件到达 ⇒ 立刻写进 run.json（回合进行中可查状态）。"""
+        _stream_sid["sid"] = sid
+        try:
+            from ci.v3.activity import ActivityStore as _AS_S, RunState as _RS_S
+            _st_s = _AS_S(args.activity_dir)
+            _cur = _st_s.load_run()
+            if _cur is not None and not _cur.session_id:
+                _cur.session_id = sid
+                _cur.session_id_verified = True
+                _st_s.save_run(_cur)
+        except Exception as exc:                # noqa: BLE001
+            print(json.dumps({"session_id_midwrite_error": str(exc)},
+                             ensure_ascii=False), file=sys.stderr)
+
+    # ⚠️ 锁在**所有收尾**（session 解析、事件/意图消费、activity_log、run.json）
+    #    完成之后才放（P0-R）：之前 `_run_round` 返回就放锁，下一轮唤醒可能
+    #    在上一轮状态落盘前进来，造成状态竞争。
+    result = _run_round(cmd, cwd=args.cwd or _alpha_workspace(), env=env,
+                        timeout=(args.timeout if args.timeout and args.timeout > 0 else None),
+                        log_path=log_path, on_session=_on_session)
 
     # ── 2.4 本次 Session id（可核验来源）──────────────────────
     #    新会话（未传 --session-id）时命令带 `--json`；DSH 首行 `type=="session"`
@@ -671,6 +767,8 @@ def main(argv: list[str] | None = None) -> int:
         _home_r = args.dsh_home or os.environ.get("DSH_HOME", "")
         if session_id:
             _sid, _sid_src = session_id, "explicit"
+        if not _sid and _stream_sid["sid"]:
+            _sid, _sid_src = _stream_sid["sid"], "stdout-json"
         if not _sid and _want_json_sid:
             _sid = _session_id_from_json_log(result.get("log") or "")
             if _sid:
@@ -822,7 +920,8 @@ def main(argv: list[str] | None = None) -> int:
                 run_id=_run_id, status="active", session_id=_sid,
                 started_at=(_prev.started_at if _prev else ""),
                 last_wake_at=datetime.now().isoformat(timespec="seconds"),
-                continuation=continuation))
+                continuation=continuation,
+                session_id_verified=(_sid_src in ("explicit", "stdout-json"))))
     except Exception as exc:                    # noqa: BLE001
         print(json.dumps({"run_persist_error": str(exc)},
                          ensure_ascii=False), file=sys.stderr)
@@ -833,6 +932,10 @@ def main(argv: list[str] | None = None) -> int:
         sys.stdout.reconfigure(encoding="utf-8", errors="replace")
         sys.stderr.reconfigure(encoding="utf-8", errors="replace")
     except Exception:                        # noqa: BLE001
+        pass
+    try:
+        gate.release(token)
+    except Exception:                          # noqa: BLE001
         pass
     print(json.dumps({"woke": True, "round": result}, ensure_ascii=False, indent=2))
     return 0 if result["rc"] == 0 else 1

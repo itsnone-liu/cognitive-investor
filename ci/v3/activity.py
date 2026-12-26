@@ -149,6 +149,9 @@ class RunState:
     last_wake_at: str = ""
     #: 本次醒来**怎么接续**（continue / new_session / end）
     continuation: str = "end"
+    #: session_id 是否来自可核验来源（stdout-json / 显式传入 / DSH 回报）。
+    #: 按 mtime 扫描猜出来的 ID 记 False —— 不得作为后续 continue 恢复的权威依据。
+    session_id_verified: bool = True
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -160,6 +163,7 @@ class RunState:
             "note": self.note,
             "last_wake_at": self.last_wake_at,
             "continuation": self.continuation,
+            "session_id_verified": bool(self.session_id_verified),
         }
 
     @classmethod
@@ -173,6 +177,7 @@ class RunState:
             note=str(data.get("note") or ""),
             last_wake_at=str(data.get("last_wake_at") or ""),
             continuation=str(data.get("continuation") or "end"),
+            session_id_verified=bool(data.get("session_id_verified", True)),
         )
 
 
@@ -514,7 +519,7 @@ class ActivityStore:
 
     # ---------------- 交接 ----------------
 
-    def checkpoint_health(self) -> dict[str, Any]:
+    def checkpoint_health(self, expect_run_id: str = "") -> dict[str, Any]:
         """检查点是否可信（E10：损坏/缺失要显式识别，不伪造进度）。
 
         checkpoint.md 是 Alpha 自己写的自由文本；这里只做**存在性与完整性**
@@ -543,9 +548,16 @@ class ActivityStore:
             out["status"] = "ok"            # 无元数据 ⇒ 按原文可用
             return out
         want = str(meta.get("sha256") or "")
+        out["meta_run_id"] = str(meta.get("run_id") or "")
+        out["meta_session_id"] = str(meta.get("session_id") or "")
         if want and want != out["sha256"]:
             out["status"] = "changed"
             out["reason"] = f"元数据 sha={want[:12]} 与当前 {out['sha256'][:12]} 不一致"
+            return out
+        # 归属隔离：交接写于另一个 Run ⇒ 新 Run 不应把它当作自己的交接
+        if expect_run_id and out["meta_run_id"] and out["meta_run_id"] != expect_run_id:
+            out["status"] = "other_run"
+            out["reason"] = f"交接属于 {out['meta_run_id']}，当前 Run 是 {expect_run_id}"
             return out
         out["status"] = "ok"
         return out
@@ -556,14 +568,18 @@ class ActivityStore:
         except OSError:
             return ''
 
-    def save_checkpoint(self, text):
+    def save_checkpoint(self, text, *, run_id: str = "", session_id: str = ""):
         body = text or ''
         atomic_write(self.checkpoint_path, body)
         try:
+            run = self.load_run()
             atomic_write(self.checkpoint_meta_path, json.dumps(
                 {"at": datetime.now().isoformat(timespec="seconds"),
                  "chars": len(body),
-                 "sha256": hashlib.sha256(body.encode("utf-8")).hexdigest()},
+                 "sha256": hashlib.sha256(body.encode("utf-8")).hexdigest(),
+                 # 绑定归属（P0-R）：交接属于哪个 Run/Session，防止新 Run 误用旧交接
+                 "run_id": run_id or (run.run_id if run else ""),
+                 "session_id": session_id or (run.session_id if run else "")},
                 ensure_ascii=False, indent=2))
         except OSError:
             pass
