@@ -136,17 +136,21 @@ def _context_from_session_log(home: str, session_id: str) -> dict:
     hits = _glob.glob(str(base / "*" / session_id / "session.v4.jsonl.zstd"))
     if not hits:
         return {}
+    text = ""
     try:
         import zstandard as _zstd
-    except Exception:                          # noqa: BLE001
-        return {}
-    try:
         with open(hits[0], "rb") as fh:
             dctx = _zstd.ZstdDecompressor()
             with dctx.stream_reader(fh) as rdr:
                 text = rdr.read().decode("utf-8", "replace")
     except Exception:                          # noqa: BLE001
-        return {}
+        try:
+            # Python 3.14 起 stdlib 有 compression.zstd（boris 用 3.14）
+            import compression.zstd as _czstd
+            with open(hits[0], "rb") as fh:
+                text = _czstd.decompress(fh.read()).decode("utf-8", "replace")
+        except Exception:                      # noqa: BLE001
+            return {}
     out: dict = {}
     for line in text.splitlines():
         line = line.strip()
