@@ -472,9 +472,13 @@ class GoalStore:
         （Alpha 说"延续"就在交接里说），换 Run 则是新 scope ⇒ 空工作集。
         ⚠️ Session 级视图由调用方按需过滤，不另设一套状态机。
         """
+        # 存续状态与激活状态分离（方案 §7.1）：一个目标被退役/达成后，
+        # 它在这个 scope 里遗留的激活记录**不该**让它继续留在当前工作集。
+        # blocked / suspended 仍可出现（激活它表示"这次要看它"，不是改存续状态）。
         rows = self._conn.execute(
             "SELECT g.* FROM goals g JOIN goal_activation a ON a.goal_id = g.id "
-            "WHERE a.scope=? ORDER BY a.at DESC LIMIT ?", (scope or "default", limit)
+            "WHERE a.scope=? AND g.status NOT IN ('retired','achieved') "
+            "ORDER BY a.at DESC LIMIT ?", (scope or "default", limit)
         ).fetchall()
         return [self._as_dict(r) for r in rows]
 
