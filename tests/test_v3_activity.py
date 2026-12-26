@@ -137,8 +137,29 @@ def test_cli_sleep_and_status(tmp_path, monkeypatch) -> None:
     from ci.v3.activity_cli import main
     rc = main(["sleep", "--delay-seconds", "60", "--reason", "等数据"])
     assert rc == 0
-    assert (tmp_path / "next_wake.json").exists()
+    # R3（2026-12-26）：预约改为多意图列表 wake_intents.json（不再覆盖写 next_wake.json）。
     store = ActivityStore(tmp_path)
-    assert store.load_wake() is not None
-    assert store.load_wake().reason == "等数据"
+    intents = store.load_intents()
+    assert len(intents) == 1
+    assert intents[0].reason == "等数据"
+    assert intents[0].kind == "research"
+
+
+def test_cli_sleep_does_not_overwrite_other_intents(tmp_path, monkeypatch) -> None:
+    """独立预约：routine 与研究预约互不覆盖（R3 多意图）。"""
+    monkeypatch.setenv("CI_ACTIVITY_DIR", str(tmp_path))
+    from ci.v3.activity_cli import main
+    assert main(["sleep", "--delay-seconds", "60", "--reason", "收盘卡"]) == 0
+    first = ActivityStore(tmp_path).load_intents()[0]
+    assert main(["sleep", "--delay-seconds", "120", "--reason", "研究",
+                 "--kind", "research"]) == 0
+    rows = ActivityStore(tmp_path).load_intents()
+    assert len(rows) == 2
+    assert {r.reason for r in rows} == {"收盘卡", "研究"}
+    # 按 intent_id 更新同一预约，不新建
+    assert main(["sleep", "--delay-seconds", "300", "--reason", "收盘卡2",
+                 "--id", first.intent_id]) == 0
+    rows = ActivityStore(tmp_path).load_intents()
+    assert len(rows) == 2
+    assert next(r for r in rows if r.intent_id == first.intent_id).reason == "收盘卡2"
 

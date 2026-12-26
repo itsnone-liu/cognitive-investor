@@ -58,8 +58,8 @@ def test_injection_separates_root_and_branch(goals: GoalStore) -> None:
     _propose(goals, "方向一")
     out = goals.injection()
     assert out["root_text"].startswith("## 根目标：")
-    assert "长期有效的目标" not in out["root_text"], "根目标部分不该混进动态分支"
-    assert "长期有效的目标" in out["branch_text"]
+    assert "目标目录" not in out["root_text"], "根目标部分不该混进动态分支"
+    assert "目标目录" in out["branch_text"]
     assert "当前激活" in out["branch_text"]
     assert "方向一" in out["branch_text"]
     # 合并后的 text 仍然包含两者（给只读 text 的旧调用方用）

@@ -129,7 +129,9 @@ def test_injection_empty_is_allowed(goals: GoalStore) -> None:
     - 当前激活为空 ⇒ "本次没有特别关注的目标"
     """
     out = goals.injection()
-    assert "没有长期有效的目标" in out["text"]
+    # R3：长期段改为「目标目录」；目录为空时给出明确的“空是合法”提示。
+    assert "目标目录" in out["text"]
+    assert "目录目前为空" in out["text"]
     assert "本次没有特别关注的目标" in out["text"]
     assert out["goals_shown"] == 0
     assert out["activated_shown"] == 0
