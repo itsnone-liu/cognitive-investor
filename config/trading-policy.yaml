@@ -96,17 +96,46 @@ stage_limits:
     默认值由调用方传入，不读本配置。
     ⇒ 本轮不擅自把它们变成生效规则。
 
-# ── ⑤ 探针账户限制（**当前没有执行点**）─────────────────────────
+# ── ⑤ 探针账户限制（2026-12-25 用户裁定 B：probe 记入 alpha、纳入根指标）──
 probe:
-  account: "alpha-probe"
+  account: "alpha"
+  tag: "is_probe"
+  root_metric_includes_probe: true
   max_nav_pct_per_order: 0.01
   max_nav_pct_total: 0.05
   min_lots: 1
   enforced: false
   note: >-
-    原样保留（原始位置 ci/v3/workspace.py:53）。
+    2026-12-25 用户裁定 B（aq_ed8def165d）：试探单记入 alpha 并打 is_probe 标记，
+    根指标 net_NAV_CAGR（按 alpha NAV）包含 probe；分账只作归因口径。
+    上限校验已在 ci/broker/paper.py 的 Broker.submit() 对 is_probe 单实现
+    （单笔 ≤1% NAV、累计 ≤5% NAV、decision_id 非空），但生产尚无 is_probe
+    下单通路、本机代码也未部署（用户选 (ii) 生产侧部署），所以此处仍标
+    enforced: false —— 部署并有 is_probe 订单前不改变任何生产行为。
+    原始位置 ci/v3/workspace.py:52。
 
-# ── ⑥ 影子账户（对照用，与实盘模拟账户隔离）─────────────────────
+# ── ⑥ 现金管理腿（2026-12-26 用户裁定 A，aq_00c3b5331d）──────────
+# 用户 2026-12-26 00:37 回复「授权 aq_00c3b5331d 同意，选 A」：
+#   把货币/短债 ETF 列为「现金等价物」、豁免 15% 单票上限，由 alpha 把闲置现金
+#   停放到 sh511360（首选：累积型、无除息表）或 sh511880（年末分红，需除息入账）。
+# 执行点：ci/broker/paper.py 的 Broker.execute()——白名单代码的买入不触发
+#   position_limit / gross_limit（其持仓也不计入风险总仓）；无额外人工额度上限，
+#   只受实际可用现金/交易规则约束；卖出同普通标的。不占 probe 额度，不改 0/1 权益门控。
+# 证据：Alpha 工作区 research/2026-12-26-idle-cash-yield.md；
+#   当前可实现约 1.0–1.4%/年、最大回撤 -0.4% ~ -1.1%。
+cash_management:
+  enabled: true
+  account: "alpha"
+  instruments: ["sh511360", "sh511880"]   # 代码可带/不带 sh 前缀（Broker 归一化为 6 位）
+  exempt_from_position_cap: true
+  exempt_from_gross_cap: true
+  max_nav_pct: null   # 用户 2026-12-26：额度不限，只受实际可用现金与交易规则约束
+  enforced: true
+  note: >-
+    2026-12-26 用户裁定 A：现金等价物按现金处理，可把闲置现金停放至白名单 ETF；
+    额度不限，只受实际可用现金/费用/交易规则约束。生产已部署；现金腿有收益后，影子账本按 A3 触发重算。
+
+# ── ⑦ 影子账户（对照用，与实盘模拟账户隔离）─────────────────────
 shadow:
   account: "alpha-shadow"
   initial_cash: 1000000

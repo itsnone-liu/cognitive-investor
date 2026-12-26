@@ -26,7 +26,7 @@ def test_config_not_overwritten(ws: Workspace) -> None:
     """配置是实验条件：已存在时不得覆盖（否则改过的阈值会被悄悄回滚）。"""
     cfg = ws.load()
     assert cfg["budget"]["daily_tokens"] == 50_000_000
-    assert cfg["root_goal"]["aspiration"] is None         # 用户裁定暂不设
+    assert cfg["root_goal"]["aspiration"] and "平均无风险利率" in cfg["root_goal"]["aspiration"]
 
     raw = ws.config_path.read_text(encoding="utf-8")
     assert "50000000" in raw          # yaml dump 不带下划线

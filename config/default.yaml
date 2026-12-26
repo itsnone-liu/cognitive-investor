@@ -24,9 +24,9 @@ models:
     - name: tokenplan-deepseek-flash
       provider: bailian-tokenplan
       base_url: https://token-plan.cn-beijing.maas.aliyuncs.com/compatible-mode/v1
-      model: deepseek-v4.1-flash
+      model: deepseek-v4.1-flash-1214
       api_key_env: TOKENPLAN_API_KEY
-      context_window: 131072
+      context_window: 1000000
       max_tokens: 8192
       timeout_s: 240
       supports_tools: true

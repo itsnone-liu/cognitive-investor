@@ -71,7 +71,8 @@ def ensure_account(app: App, initial_cash: float | None = None) -> None:
 
 
 def execute_pending(app: App, trade_date: str, account_id: str | None = None,
-                    *, unfreeze: bool = True, only: str | None = None) -> dict:
+                    *, unfreeze: bool = True, only: str | None = None,
+                    dividends: dict[str, float] | None = None) -> dict:
     """在该交易日开盘执行待执行订单，然后收盘结算。
 
     行情通过网关获取（本机或远程都一样），不直接读本地文件——
@@ -137,5 +138,6 @@ def execute_pending(app: App, trade_date: str, account_id: str | None = None,
         bar = get_bar(code, trade_date)
         if bar:
             closes[code] = bar["close"]
-    settle = app.broker.settle(acct, trade_date, closes, unfreeze=unfreeze)
+    settle = app.broker.settle(acct, trade_date, closes, unfreeze=unfreeze,
+                               dividends=dividends)
     return {"execution": res, "settlement": settle}

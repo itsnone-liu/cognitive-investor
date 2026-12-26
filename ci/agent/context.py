@@ -73,6 +73,19 @@ def build_context(*, cognition: CognitionStore, broker: Broker, account_id: str,
                            if same + other > 0 else ""))
             except Exception:  # noqa: BLE001
                 pass
+        try:
+            cm = broker.cash_management() if hasattr(broker, "cash_management") else {}
+        except Exception:  # noqa: BLE001
+            cm = {}
+        if cm.get("enabled"):
+            parts.append(
+                "- 现金管理腿（2026-12-26 用户裁定 A）："
+                + "、".join(cm.get("instruments") or [])
+                + " 为现金等价物，买入不占单票/总仓上限（风险总仓不计它们），"
+                + ("额度不另设人工上限，只受实际可用现金和交易规则约束；"
+                   if cm.get("max_nav_pct") is None
+                   else f"上限 {cm.get('max_nav_pct'):.0%} NAV；")
+                + "卖出同普通标的，不占 probe 额度。")
     except Exception as exc:  # noqa: BLE001
         parts.append(f"## 模拟账户\n（读取失败：{exc}）——不要臆测持仓")
 

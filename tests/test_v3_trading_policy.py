@@ -90,3 +90,16 @@ def test_unenforced_values_are_marked_as_such(policy: dict) -> None:
     """
     for key in ("stage_limits", "probe"):
         assert policy[key].get("enforced") is False, f"{key} 必须标 enforced: false"
+
+
+def test_cash_management_section_is_a_real_policy(policy: dict) -> None:
+    """2026-12-26 用户裁定 A（aq_00c3b5331d）：现金管理腿有执行点（paper.execute）。
+
+    它不同于 probe / stage_limits —— 这份值会被 `Broker.execute()` 读取并改变
+    行为，所以不能标 `enforced: false`。
+    """
+    cm = policy["cash_management"]
+    assert cm["enabled"] is True
+    assert cm["instruments"]
+    assert cm["max_nav_pct"] is None
+    assert cm["enforced"] is True

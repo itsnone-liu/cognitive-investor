@@ -24,6 +24,14 @@ from ci.gateway.meta import board_of, price_limit_pct
 BarFn = Callable[[str, str], dict | None]
 MAX_CARRY_DAYS = 5
 
+
+def _code6(code: str) -> str:
+    """归一化证券代码为 6 位（接受 600519 / sh600519 / SH600519）。"""
+    s = str(code or "").strip().lower()
+    if len(s) > 2 and s[:2] in ("sh", "sz", "bj"):
+        s = s[2:]
+    return s
+
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS accounts(
   id TEXT PRIMARY KEY, name TEXT, initial_cash REAL, created_at TEXT, config_json TEXT);
@@ -37,17 +45,23 @@ CREATE TABLE IF NOT EXISTS orders(
   id TEXT PRIMARY KEY, account_id TEXT, submitted_on TEXT, trade_date TEXT,
   code TEXT, side TEXT, qty INTEGER, order_type TEXT, limit_price REAL,
   status TEXT, reject_reason TEXT, decision_id TEXT, reason TEXT,
-  idempotency_key TEXT UNIQUE, created_at TEXT);
+  idempotency_key TEXT UNIQUE, created_at TEXT, is_probe INTEGER DEFAULT 0);
 
 CREATE TABLE IF NOT EXISTS fills(
   id INTEGER PRIMARY KEY AUTOINCREMENT, order_id TEXT, account_id TEXT,
   trade_date TEXT, code TEXT, side TEXT, qty INTEGER, price REAL,
   gross REAL, commission REAL, stamp_duty REAL, transfer_fee REAL,
-  slippage_cost REAL, net_cash_flow REAL, executed_at TEXT, bar_open REAL);
+  slippage_cost REAL, net_cash_flow REAL, executed_at TEXT, bar_open REAL,
+  is_probe INTEGER DEFAULT 0);
 
 CREATE TABLE IF NOT EXISTS cash_ledger(
   id INTEGER PRIMARY KEY AUTOINCREMENT, account_id TEXT, trade_date TEXT,
   kind TEXT, amount REAL, balance_after REAL, ref TEXT, created_at TEXT);
+
+CREATE TABLE IF NOT EXISTS dividends(
+  id INTEGER PRIMARY KEY AUTOINCREMENT, account_id TEXT, code TEXT,
+  trade_date TEXT, dividend_per_share REAL, qty INTEGER, amount REAL,
+  ref TEXT, created_at TEXT, UNIQUE(account_id, code, trade_date));
 
 CREATE TABLE IF NOT EXISTS nav_history(
   account_id TEXT, trade_date TEXT, cash REAL, market_value REAL, nav REAL,
@@ -70,6 +84,9 @@ class OrderRequest:
     order_type: str = "open"   # V1 仅支持 open
     limit_price: float | None = None
     idempotency_key: str = ""
+    # 2026-12-25 用户裁定 B（aq_ed8def165d）：试探单记入 alpha 并打 is_probe
+    # 标记；根指标 net_NAV_CAGR 按 alpha NAV 计算，包含 probe 盈亏。
+    is_probe: bool = False
 
     def key(self) -> str:
         if self.idempotency_key:
@@ -81,6 +98,11 @@ class OrderRequest:
 
 
 class Broker:
+    # 2026-12-25 试探仓上限（用户裁定 B；合同 §6 第 2 条）。每笔 probe 买单与
+    # 累计 probe 敞口都以 alpha 账户最近 NAV 为基数校验。
+    PROBE_MAX_NAV_PCT_PER_ORDER = 0.01
+    PROBE_MAX_NAV_PCT_TOTAL = 0.05
+
     def __init__(self, db_path: str | Path, cfg: BrokerConfig, *,
                  policy=None):
         self.db_path = Path(db_path)
@@ -90,6 +112,9 @@ class Broker:
         #    正常路径一定会传进来——`ci.config.load` 会加载政策并传下去）。
         if policy is not None:
             self.apply_policy(policy)
+        # 2026-12-26 用户裁定 A（aq_00c3b5331d）：现金管理腿。白名单内的现金等价
+        # ETF 买入不占单票/总仓上限；没有 policy（老测试/兜底路径）⇒ 不豁免任何标的。
+        self._cash_mgmt = dict(policy.cash_management) if policy is not None else {}
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
         self._conn = sqlite3.connect(self.db_path, timeout=15)
         self._conn.row_factory = sqlite3.Row
@@ -99,6 +124,9 @@ class Broker:
         # 2026-12-06 (V3 P0-2)：订单名义金额占用。买入单必须在提交期就占住现金，
         # 否则三个决策窗口共享同一笔未扣减的现金视图，模型会误判"钱还够"。
         self._ensure_column("orders", "est_notional", "REAL")
+        # 2026-12-25 用户裁定 B：试探单留痕列（老库补列，历史行默认 0）
+        self._ensure_column("orders", "is_probe", "INTEGER DEFAULT 0")
+        self._ensure_column("fills", "is_probe", "INTEGER DEFAULT 0")
 
     def _ensure_column(self, table: str, column: str, decl: str) -> None:
         """轻量迁移：老库补列，不改历史行。"""
@@ -215,6 +243,8 @@ class Broker:
                     "status": existing["status"], "reject_reason": existing["reject_reason"]}
 
         reasons = []
+        if order.is_probe and not (order.decision_id or "").strip():
+            reasons.append("试探单必须绑定预测记录（decision_id 非空，合同 §6.3）")
         now_hm = (submitted_at or _now_same_day(today))[-8:-3]
         if not _is_tradable_date(order.trade_date, today):
             reasons.append(f"trade_date {order.trade_date} 早于今天 {today}（禁止时间穿越）")
@@ -292,6 +322,20 @@ class Broker:
                     reasons.append(
                         f"可用现金不足（已扣除未成交买单占用 {reserved_cash:.0f}）："
                         f"可用 {free:.0f} + 本通道卖单 {incoming_same:.0f} < 需 {est:.0f}")
+            if order.is_probe and est is not None:
+                nav = self._last_nav(account_id) or self.cash(account_id)
+                if nav > 0:
+                    if est > self.PROBE_MAX_NAV_PCT_PER_ORDER * nav + 1e-9:
+                        reasons.append(
+                            f"试探单单笔超限：名义 {est:.0f} > "
+                            f"{self.PROBE_MAX_NAV_PCT_PER_ORDER:.0%} NAV "
+                            f"{self.PROBE_MAX_NAV_PCT_PER_ORDER * nav:.0f}（合同 §6.2）")
+                    exposure = self._probe_exposure(account_id)
+                    if exposure + est > self.PROBE_MAX_NAV_PCT_TOTAL * nav + 1e-9:
+                        reasons.append(
+                            f"累计试探敞口超限：已用 {exposure:.0f} + 本单 {est:.0f} > "
+                            f"{self.PROBE_MAX_NAV_PCT_TOTAL:.0%} NAV "
+                            f"{self.PROBE_MAX_NAV_PCT_TOTAL * nav:.0f}（合同 §6.2）")
 
         order_id = f"{account_id}:{order.trade_date}:{order.code}:{order.side}:{abs(hash(key)) % 10**10}"
         status = "pending" if not reasons else "rejected"
@@ -299,11 +343,12 @@ class Broker:
             self._conn.execute(
                 "INSERT INTO orders(id,account_id,submitted_on,trade_date,code,side,qty,order_type,"
                 "limit_price,status,reject_reason,decision_id,reason,idempotency_key,created_at,"
-                "est_notional)"
-                " VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                "est_notional,is_probe)"
+                " VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                 (order_id, account_id, today, order.trade_date, order.code, order.side, order.qty,
                  order.order_type, order.limit_price, status, "; ".join(reasons) or None,
-                 order.decision_id, order.reason, key, _now(), est))
+                 order.decision_id, order.reason, key, _now(), est,
+                 1 if order.is_probe else 0))
         return {"ok": not reasons, "order_id": order_id, "status": status,
                 "reject_reason": "; ".join(reasons) or None}
 
@@ -439,17 +484,55 @@ class Broker:
             held = next((p for p in pos_rows if p["code"] == code), None)
             new_qty = (held["qty"] if held else 0) + qty
             base_nav = nav_snapshot if nav_snapshot > 0 else cash + mv
-            if base_nav > 0 and price * new_qty / base_nav > self.cfg.max_position_pct:
-                self._set_status(od["id"], "rejected",
-                                 f"单票仓位超限 {price * new_qty / base_nav:.2%} > "
-                                 f"{self.cfg.max_position_pct:.0%}")
-                return {"order_id": od["id"], "status": "rejected", "reason": "position_limit"}
-            held_value = (held["qty"] * local_marks.get(code, price)) if held else 0.0
-            gross_after = mv - held_value + price * new_qty
-            if base_nav > 0 and gross_after / base_nav > self.cfg.max_gross_pct:
-                self._set_status(od["id"], "rejected",
-                                 f"总仓位超限 {gross_after / base_nav:.2%} > {self.cfg.max_gross_pct:.0%}")
-                return {"order_id": od["id"], "status": "rejected", "reason": "gross_limit"}
+            if not od.get("is_probe"):
+                # 合同 §6.2：probe 不占用主策略仓位上限（它有自己的 1%/5% 上限，
+                # 已在 submit 校验）。非 probe（主策略）仍走原 15%/80% 风控。
+                # 2026-12-26 用户裁定 A（aq_00c3b5331d）：现金管理腿。白名单内的
+                # 现金等价 ETF 按现金处理——默认豁免单票上限与总仓上限（其持仓也
+                # 不计入风险总仓），但受独立的 max_nav_pct 上限约束。
+                cm = self._cash_mgmt or {}
+                cash_codes = self._cash_equiv_codes()
+                is_cash_eq = _code6(code) in cash_codes
+                exempt_pos = bool(cm.get("exempt_from_position_cap", True))
+                exempt_gross = bool(cm.get("exempt_from_gross_cap", True))
+                held_value = (held["qty"] * local_marks.get(code, price)) if held else 0.0
+                if not (is_cash_eq and exempt_pos):
+                    if base_nav > 0 and price * new_qty / base_nav > self.cfg.max_position_pct:
+                        self._set_status(od["id"], "rejected",
+                                         f"单票仓位超限 {price * new_qty / base_nav:.2%} > "
+                                         f"{self.cfg.max_position_pct:.0%}")
+                        return {"order_id": od["id"], "status": "rejected",
+                                "reason": "position_limit"}
+                # 2026-12-26 用户：现金产品额度不限（只受实际可用现金与交易规则约束）。
+                # 保留 max_nav_pct 作为显式可配置上限的兼容；null/缺省表示不设限。
+                raw_cap = cm.get("max_nav_pct")
+                if is_cash_eq and raw_cap is not None:
+                    cap = float(raw_cap)
+                    cash_eq_value = sum(
+                        (local_marks.get(p["code"]) or p["avg_cost"]) * p["qty"]
+                        for p in pos_rows if _code6(p["code"]) in cash_codes)
+                    after = cash_eq_value - held_value + price * new_qty
+                    if base_nav > 0 and after / base_nav > cap + 1e-12:
+                        self._set_status(
+                            od["id"], "rejected",
+                            f"现金管理腿超限 {after / base_nav:.2%} > {cap:.0%}")
+                        return {"order_id": od["id"], "status": "rejected",
+                                "reason": "cash_management_limit"}
+                if not (is_cash_eq and exempt_gross):
+                    if exempt_gross:
+                        risk_mv = sum(
+                            (local_marks.get(p["code"]) or p["avg_cost"]) * p["qty"]
+                            for p in pos_rows if _code6(p["code"]) not in cash_codes)
+                        gross_after = (risk_mv
+                                       - (held_value if held and not is_cash_eq else 0.0)
+                                       + (0.0 if is_cash_eq else price * new_qty))
+                    else:
+                        gross_after = mv - held_value + price * new_qty
+                    if base_nav > 0 and gross_after / base_nav > self.cfg.max_gross_pct:
+                        self._set_status(od["id"], "rejected",
+                                         f"总仓位超限 {gross_after / base_nav:.2%} > {self.cfg.max_gross_pct:.0%}")
+                        return {"order_id": od["id"], "status": "rejected",
+                                "reason": "gross_limit"}
             new_cash = cash - need
         else:
             held = next((p for p in pos_rows if p["code"] == code), None)
@@ -465,14 +548,15 @@ class Broker:
         self._conn.execute(
             "INSERT INTO fills(order_id,account_id,trade_date,code,side,qty,price,gross,"
             "commission,stamp_duty,transfer_fee,slippage_cost,net_cash_flow,executed_at,bar_open,"
-            "bar_close) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            "bar_close,is_probe) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
             (od["id"], account_id, trade_date, code, side, qty, price, gross,
              commission, stamp, transfer_fee, slippage_cost,
              (-(gross + commission + transfer_fee) if side == "buy"
               else gross - commission - transfer_fee - stamp),
              _now(),
              float(bar["open"]) if bar else None,
-             open_px if od.get("order_type") == "close" else None))
+             open_px if od.get("order_type") == "close" else None,
+             1 if od.get("is_probe") else 0))
         self._conn.execute(
             "INSERT INTO cash_ledger(account_id,trade_date,kind,amount,balance_after,ref,created_at)"
             " VALUES(?,?,?,?,?,?,?)",
@@ -512,16 +596,65 @@ class Broker:
                     " WHERE account_id=? AND code=?",
                     (new_qty, new_qty, _now(), account_id, code))
 
+    # ---------------- corporate actions ----------------
+    def credit_dividends(self, account_id: str, trade_date: str,
+                         dividends: dict[str, float] | None) -> list[dict]:
+        """除息日把现金分红记入账户现金（2026-12-25 用户授权，幂等）。
+
+        `dividends` 为 {code: 每股现金分红}。只对当前持仓入账；同一
+        (account, code, trade_date) 只入账一次，盘中午盘/尾盘与盘后多次结算
+        不会重复记。会计规则见
+        research/2026-12-25-dividend-accounting-decision.md（不复权价盯市 +
+        除息日现金入账；不自动再投；忽略到账时滞与红利税）。`avg_cost` 不因
+        分红下调，NAV 只由现金 + 市值决定。
+        """
+        if not dividends:
+            return []
+        held = {p["code"]: int(p["qty"]) for p in self.positions(account_id)}
+        out: list[dict] = []
+        with self._conn:
+            for code, dps in dividends.items():
+                qty = held.get(code, 0)
+                dps = float(dps or 0.0)
+                if qty <= 0 or dps <= 0:
+                    continue
+                ref = f"div:{code}:{trade_date}"
+                row = self._conn.execute(
+                    "SELECT id FROM dividends WHERE account_id=? AND code=? AND trade_date=?",
+                    (account_id, code, trade_date)).fetchone()
+                if row:
+                    continue
+                amount = round(qty * dps, 2)
+                cur = self._conn.execute(
+                    "SELECT balance_after FROM cash_ledger WHERE account_id=?"
+                    " ORDER BY id DESC LIMIT 1", (account_id,)).fetchone()
+                balance = (float(cur["balance_after"]) if cur else 0.0) + amount
+                self._conn.execute(
+                    "INSERT INTO dividends(account_id,code,trade_date,dividend_per_share,"
+                    "qty,amount,ref,created_at) VALUES(?,?,?,?,?,?,?,?)",
+                    (account_id, code, trade_date, dps, qty, amount, ref, _now()))
+                self._conn.execute(
+                    "INSERT INTO cash_ledger(account_id,trade_date,kind,amount,balance_after,"
+                    "ref,created_at) VALUES(?,?,?,?,?,?,?)",
+                    (account_id, trade_date, "dividend", amount, round(balance, 2),
+                     ref, _now()))
+                out.append({"code": code, "trade_date": trade_date,
+                            "dividend_per_share": dps, "qty": qty, "amount": amount})
+        return out
+
     # ---------------- EOD settlement ----------------
     def settle(self, account_id: str, trade_date: str, closes: dict[str, float],
-               *, unfreeze: bool = True) -> dict:
+               *, unfreeze: bool = True,
+               dividends: dict[str, float] | None = None) -> dict:
         """收盘估值 + NAV/回撤（幂等）。`unfreeze` 控制是否执行 T+1 解冻。
 
         `unfreeze=True`（盘后结算）→ available_qty=qty：当日买入的份额「下一个交易日」
         起可卖，这也是次日下单时的可卖口径。
         `unfreeze=False`（盘中结算：午盘 13:05 / 尾盘 15:12）→ 不动 available_qty，
         否则当日买入会在盘中就被解冻，尾盘通道就能把 13:00 买到的票 15:00 卖掉，T+1 被架空。
+        `dividends` 为当日除息表的 {code: 每股现金分红}，在估值前入账（幂等）。
         """
+        div_credits = self.credit_dividends(account_id, trade_date, dividends)
         if unfreeze:
             with self._conn:
                 self._conn.execute(
@@ -552,7 +685,7 @@ class Broker:
                  round(peak, 2), round(dd, 6), json.dumps(detail, ensure_ascii=False)))
         return {"trade_date": trade_date, "cash": round(cash, 2), "market_value": round(mv, 2),
                 "nav": round(nav, 2), "peak_nav": round(peak, 2), "drawdown": round(dd, 6),
-                "positions": detail}
+                "positions": detail, "dividends_credited": div_credits}
 
     # ---------------- state ----------------
     def state(self, account_id: str) -> dict:
@@ -596,6 +729,23 @@ class Broker:
             (account_id,)).fetchone()
         return float(row["nav"]) if row else 0.0
 
+    def _probe_exposure(self, account_id: str) -> float:
+        """累计 probe 敞口（合同 §6.2 的 5% NAV 上限用）。
+
+        口径：已成交 probe 买单成交额 − 已成交 probe 卖单成交额 + 未成交 probe
+        买单名义金额。按成本而非市值计，属于保守近似（5 日窗口内 510300 价格
+        变化对 5% 上限的影响在 0.1pp 量级）；要精确市值口径需在结算时另记
+        probe 持仓，暂不做。
+        """
+        filled = self._conn.execute(
+            "SELECT COALESCE(SUM(CASE WHEN side='buy' THEN gross ELSE -gross END),0) AS v"
+            " FROM fills WHERE account_id=? AND is_probe=1", (account_id,)).fetchone()["v"]
+        pending = self._conn.execute(
+            "SELECT COALESCE(SUM(est_notional),0) AS v FROM orders"
+            " WHERE account_id=? AND is_probe=1 AND status='pending' AND side='buy'",
+            (account_id,)).fetchone()["v"]
+        return float(filled or 0.0) + float(pending or 0.0)
+
     def _last_known_close(self, account_id: str, code: str, trade_date: str) -> float | None:
         row = self._conn.execute(
             "SELECT positions_json FROM nav_history WHERE account_id=? AND trade_date<?"
@@ -609,6 +759,28 @@ class Broker:
         except (json.JSONDecodeError, TypeError):
             return None
         return None
+
+    def _cash_equiv_codes(self) -> set[str]:
+        """2026-12-26 用户裁定 A：当前生效的现金等价物代码集合（6 位归一化）。
+
+        `_cash_mgmt` 来自 trading-policy.yaml 的 `cash_management` 段；未配置或
+        `enabled: false` ⇒ 空集合（不豁免任何标的）。
+        """
+        cm = self._cash_mgmt or {}
+        if not cm.get("enabled"):
+            return set()
+        return {_code6(c) for c in (cm.get("instruments") or [])}
+
+    def cash_management(self) -> dict:
+        """现金管理腿的只读视图（供上下文/核对使用，不改变任何状态）。"""
+        cm = self._cash_mgmt or {}
+        return {
+            "enabled": bool(cm.get("enabled")) and bool(cm.get("instruments")),
+            "instruments": sorted(self._cash_equiv_codes()),
+            "max_nav_pct": (float(cm["max_nav_pct"]) if cm.get("max_nav_pct") is not None else None),
+            "exempt_from_position_cap": bool(cm.get("exempt_from_position_cap", True)),
+            "exempt_from_gross_cap": bool(cm.get("exempt_from_gross_cap", True)),
+        }
 
     def _market_value(self, positions: list[dict], marks: dict[str, float]) -> float:
         total = 0.0

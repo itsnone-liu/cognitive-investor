@@ -111,6 +111,15 @@ class TradingPolicy:
     def stages(self) -> dict[str, Any]:
         return dict(self.raw.get("stages") or {})
 
+    @property
+    def cash_management(self) -> dict[str, Any]:
+        """2026-12-26 用户裁定 A（aq_00c3b5331d）：现金等价物白名单与上限。
+
+        执行点在 `ci/broker/paper.py` 的 `Broker.execute()`（买入白名单代码豁免
+        单票/总仓上限，并受 `max_nav_pct` 约束）。缺省（未配置）⇒ 不豁免任何标的。
+        """
+        return dict(self.raw.get("cash_management") or {})
+
 
 def policy_path_from_v3(v3_path: str | Path) -> Path:
     """从 `v3.yaml` 解析出政策文件路径。

@@ -189,7 +189,7 @@ def _alpha_workspace() -> str | None:
     return str(work) if work.is_dir() else None
 
 def _run_round(cmd: list[str], *, cwd: str | None, env: dict[str, str],
-               timeout: int, log_path: Path) -> dict[str, Any]:
+               timeout: int | None, log_path: Path) -> dict[str, Any]:
     """跑一次 alpha 回合，输出落文件。"""
     started = time.time()
     try:
@@ -228,6 +228,9 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--pool", default="default")
     ap.add_argument("--day", default="")
     ap.add_argument("--day-offset-hours", type=int, default=8)
+    ap.add_argument("--max-sleep-minutes", type=int,
+                    default=int(os.environ.get("CI_MAX_SLEEP_MIN", "30")),
+                    help="额度未耗尽时，单次自主休眠的上限（分钟）")
     ap.add_argument("--dsh-bin", default="")
     ap.add_argument("--node-dir", default="",
                     help="node 所在目录（dsh.CMD 是调 node 的 batch shim）")
@@ -243,7 +246,8 @@ def main(argv: list[str] | None = None) -> int:
                          "WRITE_DAC **且** WRITE_OWNER；CI 源码根没有 ⇒ "
                          "grantWrite 报 Win32 5（2026-12-12 实测）。"
                          "留空则自动取 DSH_HOME 同级的 work 目录。")
-    ap.add_argument("--timeout", type=int, default=3600)
+    ap.add_argument("--timeout", type=int, default=None,
+                    help="旧参数；总时限不作为约束，0 或未给表示不限。每日 token 额度仍由预算网关约束。")
     ap.add_argument("--activity-dir", default="",
                     help="Alpha 的活动状态目录（next_wake.json / checkpoint.md / run.json）"
                          "⚠️ 默认取 **--dsh-home 同级的 work 目录**——"
@@ -301,6 +305,27 @@ def main(argv: list[str] | None = None) -> int:
     #    ⇒ 额度被假占用（实测：小白马账本里挂着 109,506 token 的 held）。
     #    判据是**进程存活**不是时间（请求可能已发出并产生消耗）。
     day = args.day or _budget_day(args.day_offset_hours)
+
+    # ── 0.4 当日额度池：每天自动建（2026-12-14 用户要求）─────────
+    # 之前只有别的一次性脚本跑过才建池 ⇒ 跨日后第一次唤醒 limit=0 被拒，
+    # 变成"先查、再手工补"。这里按 v3.yaml 的 budget.pools 幂等 ensure。
+    _budget_remaining = 0
+    try:
+        import yaml
+        _root_env = os.environ.get("DSH_V3_ROOT", str(Path.home() / ".dsh-v3"))
+        _cfg_path = Path(_root_env) / "config" / "v3.yaml"
+        _cfg = yaml.safe_load(_cfg_path.read_text(encoding="utf-8")) or {}
+        _pools = (_cfg.get("budget") or {}).get("pools") or {}
+        from ci.v3.budget import BudgetGateway
+        if _pools:
+            BudgetGateway(budget_db).ensure_day(day, _pools)
+        _gw = BudgetGateway(budget_db)
+        _spent, _held = _gw.used(day, args.pool)
+        _budget_remaining = max(0, _gw.limit(day, args.pool) - _spent - _held)
+    except Exception as exc:                       # noqa: BLE001
+        print(json.dumps({"ensure_day_error": str(exc)}, ensure_ascii=False),
+              file=sys.stderr)
+
     reaped: list[dict[str, Any]] = []
     if not args.no_reap:
         try:
@@ -333,14 +358,28 @@ def main(argv: list[str] | None = None) -> int:
     #    fallback         = 保底间隔（自主，但非它主动安排）
     #    no_intent        = 没有意图（自主）
     _trigger = "unknown"
+    _active_intents = []
+    _occasion_intents = []
+    _resume_session_id = ""
+    _restore_run = None
+    # ⚠️ 2026-12-19 (boris) fix: hoist the import out of the conditional.
+    # `--ignore-wake-intent` skipped this block, so the later
+    # `RunController(...)` call (section 2.5) raised
+    #   NameError: cannot access local variable 'RunController' ...
+    # which silently disabled event/intent consumption.
+    from ci.v3.activity import ActivityStore, RunController
     if not args.ignore_wake_intent:
         try:
-            from ci.v3.activity import ActivityStore, RunController
             _ctl = RunController(ActivityStore(args.activity_dir))
             _dec = _ctl.decide(now=datetime.now(),
-                              fallback_minutes=args.fallback_minutes)
+                              fallback_minutes=args.fallback_minutes,
+                              max_sleep_minutes=args.max_sleep_minutes,
+                              budget_remaining=_budget_remaining)
             _wake_intent_due = (_dec.get("reason") == "wake_intent_due")
+            _occasion_intents = [ _dec["intent"] ] if _dec.get("intent") else []
+            _active_intents = [ _dec["intent"] ] if _wake_intent_due and _dec.get("intent") else []
             _trigger = str(_dec.get("reason") or "unknown")
+            _resume_session_id = str(_dec.get("session_id") or "")
             if not _dec.get("start"):
                 # ⚠️ 单行 JSON：调用方（测试、运维脚本）按第一行解析。
                 print(json.dumps({
@@ -416,12 +455,8 @@ def main(argv: list[str] | None = None) -> int:
                                   for e in _events2]
             print(json.dumps({"events_pending_delivery": len(_pending_event_ids)},
                              ensure_ascii=False), file=sys.stderr)
-        if _wake_intent_due:
-            _int2 = _ctl2.store.load_wake()
-            if _int2 is not None and _int2.is_valid():
-                _ctl2.store.clear_wake()
-                print(json.dumps({"wake_intent_consumed": _int2.to_dict()},
-                                 ensure_ascii=False), file=sys.stderr)
+        # Multi-intent accounting is delayed until the round confirms delivery.
+        # Do not clear next_wake here: only after its snapshot is used.
     except Exception as exc:                    # noqa: BLE001
         print(json.dumps({"wake_consume_error": str(exc)},
                          ensure_ascii=False), file=sys.stderr)
@@ -458,8 +493,17 @@ def main(argv: list[str] | None = None) -> int:
     try:
         from ci.v3.activity import ActivityStore as _AS
         _st = _AS(args.activity_dir)
-        _wake = _st.load_wake()
-        if _wake is not None:
+        _selected_for_start = _active_intents if _active_intents else _occasion_intents
+        _wake = _st.load_wake() if not _selected_for_start else None
+        if _selected_for_start:
+            sample = _selected_for_start[0]
+            continuation = str(sample.get("continuation") or "new_session")
+            # Intent id is the durable link. Never use an old Research Run for
+            # a new routine appointment. Explicit continue can restore its Run.
+            _restore_run = str(sample.get("run_id") or "")
+            if continuation == "new_session" and not _restore_run:
+                run_id = ""
+        elif _wake is not None:
             continuation = _wake.continuation or "end"
         # ⚠️ **Alpha 自己发现的第二个缺陷**（2026-12-13）：
         #    continuation **只从 next_wake.json 读** ⇒ 事件唤醒时读不到
@@ -476,10 +520,10 @@ def main(argv: list[str] | None = None) -> int:
                 #（"end" 会开新 Run ⇒ 丢上下文）
                 continuation = "continue"
         if continuation == "continue" and run_state is not None:
-            session_id = run_state.session_id or ""
-        if continuation == "end":
-            # ⚠️ **end = 结束旧 Run** ⇒ 新 Run（新的 run_id），
-            #    工作集随之清空（激活作用域是 run_id ⇒ 天然清空）。
+            if not _restore_run or _restore_run == run_id:
+                session_id = run_state.session_id or ""
+        if continuation == "end" or (_trigger == "root_review" and continuation == "new_session"):
+            # A root-level or ended occasion does not inherit a local workset.
             run_id = ""
     except Exception as exc:                    # noqa: BLE001
         print(json.dumps({"session_error": str(exc)},
@@ -506,7 +550,13 @@ def main(argv: list[str] | None = None) -> int:
                          ensure_ascii=False), file=sys.stderr)
     if session_id:
         cmd += ["--session-id", session_id]
-    cmd.append(WAKE_PROMPT)
+    _occasion = []
+    for _i in _occasion_intents:
+        _occasion.append("- [" + str(_i.get("kind") or "research") + "] " + str(_i.get("reason") or "（没有指定主题；这是重新审视方向的机会）"))
+    _occasion_text = ("\n\n本次通过调度进入活动的线索（仅为线索，不是必须执行的任务）：\n" + "\n".join(_occasion)) if _occasion else ""
+    if _trigger in ("root_review", "max_sleep"):
+        _occasion_text += "\n\n现在可以自主选择是否有值得投入的方向，也可以重新审视已有目标、探索或等待；没有必须做的事。"
+    cmd.append(WAKE_PROMPT + _occasion_text)
     env = {**os.environ}
     # ⚠️ `dsh.CMD` 是个 batch shim，里面调 `node` ⇒ node 必须在 PATH 上。
     #    小白马上 node 在 D:\dsh\node（小白马部署脚本会把它加进 PATH，
@@ -526,7 +576,7 @@ def main(argv: list[str] | None = None) -> int:
     log_path = Path(args.log or (lock_path.parent / "wake-last.log"))
     try:
         result = _run_round(cmd, cwd=args.cwd or _alpha_workspace(), env=env,
-                            timeout=args.timeout, log_path=log_path)
+                            timeout=(args.timeout if args.timeout and args.timeout > 0 else None), log_path=log_path)
     finally:
         # ⚠️ 无论回合成功失败都要放锁——否则下一次唤醒会被自己的残留锁挡住。
         #    用 token 放（take_over 保留了 token）。
@@ -537,6 +587,29 @@ def main(argv: list[str] | None = None) -> int:
     #    回合失败 ⇒ 消息**保留**，下一轮还能看到（不丢用户的话）。
     #    ⇒ 这就是"接续 → 入上下文 → 确认 → 消费"里的最后一步。
     _round_ok = (result.get("rc") == 0)
+    if _round_ok:
+        try:
+            from ci.v3.activity import ActivityStore as _AS4, WakeIntent as _WI4
+            _st4 = _AS4(args.activity_dir)
+            for selected in _active_intents:
+                _st4.remove_intent(str(selected.get("intent_id") or ""), wake_at=str(selected.get("wake_at") or ""))
+            _kinds = {str(x.get("kind") or "research") for x in _active_intents}
+            _rest = _st4.load_intents()
+            if _active_intents and _kinds <= {"routine"} and not any(i.kind in ("research", "global") for i in _rest):
+                from datetime import timedelta
+                # One recovered root occasion, consumed once. Do not let routine
+                # decide the next root activity; nor fabricate a repeated loop.
+                _next_root = datetime.now().astimezone() + timedelta(minutes=1)
+                _st4.upsert_intent(_WI4.make(
+                    wake_at=_next_root.isoformat(timespec="seconds"), kind="research",
+                    reason="局部履约已经结束；现在可以回到根目标自行决定是否继续研究、换方向、或休息。不是必须执行的任务。",
+                    continuation="new_session"))
+            if not _active_intents and _wake_intent_due:
+                legacy = _st4.load_wake()
+                if legacy is not None and legacy.wake_at == _dec.get("intent", {}).get("wake_at"):
+                    _st4.clear_wake()
+        except Exception as exc:
+            print(json.dumps({"wake_consume_error": str(exc)}, ensure_ascii=False), file=sys.stderr)
     if _pending_event_ids:
         try:
             _ctl3 = RunController(ActivityStore(args.activity_dir))
@@ -590,14 +663,24 @@ def main(argv: list[str] | None = None) -> int:
         #    否则 Session id 永远取不到（DSH_HOME 是 DSH 真正用的家目录）。
         _home = args.dsh_home or os.environ.get("DSH_HOME", "")
         _sid = session_id or _newest_session_id(_home)
-        _st2.save_run(_RS(
-            run_id=_run_id,
-            status="active",
-            session_id=_sid,
-            started_at=(_prev.started_at if _prev else ""),
-            last_wake_at=datetime.now().isoformat(timespec="seconds"),
-            continuation=continuation,
-        ))
+        _after = _st2.load_run()
+        _explicit_end = bool(_after and _after.run_id in (_run_id, "") and _after.status == "ended" and _after.note == "ended by alpha")
+        if _explicit_end:
+            # Preserve activity_end's terminal state and associate its session.
+            # Retain the run wake time so max_sleep cooldown is not reset to
+            # never-woken after every explicit end (which caused rapid root reviews).
+            _ended = _after
+            _ended.session_id = _ended.session_id or _sid
+            _ended.started_at = _ended.started_at or (_prev.started_at if _prev else "")
+            _ended.last_wake_at = datetime.now().isoformat(timespec="seconds")
+            _ended.continuation = continuation
+            _st2.save_run(_ended)
+        else:
+            _st2.save_run(_RS(
+                run_id=_run_id, status="active", session_id=_sid,
+                started_at=(_prev.started_at if _prev else ""),
+                last_wake_at=datetime.now().isoformat(timespec="seconds"),
+                continuation=continuation))
     except Exception as exc:                    # noqa: BLE001
         print(json.dumps({"run_persist_error": str(exc)},
                          ensure_ascii=False), file=sys.stderr)

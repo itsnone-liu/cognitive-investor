@@ -32,10 +32,10 @@ from ci.v3.stage_token import StageTokenService
 
 DEFAULT_CONFIG: dict[str, Any] = {
     "root_goal": {
-        # 用户 2026-12-06 裁定：aspiration 暂不设，只记实际值
+        # 用户 2026-12-26：盈利必须显著超过平均无风险利率；正收益本身不够
         "id": "improve_long_term_net_return",
         "metric": "net_NAV_CAGR",
-        "aspiration": None,
+        "aspiration": "盈利不是正收益：长期风险调整后净收益必须显著超过同等期限的平均无风险利率（银行存款/货币基金等基准），否则不算盈利",
         "account": "alpha",
         "constraints_ref": "02-runtime-contract@v0.1",
     },
@@ -49,8 +49,19 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "max_orders_per_stage": 3,
         "stage_token_ttl_minutes": 30,
     },
-    "probe": {"account": "alpha-probe", "max_nav_pct_per_order": 0.01,
+    # 2026-12-25 用户裁定 B（aq_ed8def165d）：试探单记入 alpha 并打 is_probe
+    # 标记；根指标 net_NAV_CAGR（按 alpha NAV）包含 probe；分账仅作归因口径。
+    "probe": {"account": "alpha", "tag": "is_probe",
+              "root_metric_includes_probe": True,
+              "max_nav_pct_per_order": 0.01,
               "max_nav_pct_total": 0.05, "min_lots": 1},
+    # 2026-12-26 用户裁定 A（aq_00c3b5331d）：现金等价物白名单（执行点
+    # ci/broker/paper.py；本模板与 trading-policy.yaml 同步）。
+    "cash_management": {"enabled": True, "account": "alpha",
+                        "instruments": ["sh511360", "sh511880"],
+                        "exempt_from_position_cap": True,
+                        "exempt_from_gross_cap": True,
+                        "max_nav_pct": None},
     "feishu": {"chat_id": "oc_c034ac4717eb5346ad7558c83f3a9d17",
                "name": "股票agent", "daily_nonurgent_limit": 3},
     "shadow": {"account": "alpha-shadow", "initial_cash": 1_000_000},

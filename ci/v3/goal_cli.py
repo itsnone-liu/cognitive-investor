@@ -31,7 +31,7 @@ STATUSES = ("proposed", "active", "blocked", "suspended", "achieved", "retired")
 _DEFAULT_ROOT_GOAL: dict[str, Any] = {
     "id": "improve_long_term_net_return",
     "metric": "net_NAV_CAGR",
-    "aspiration": None,
+    "aspiration": "盈利不是正收益：长期风险调整后净收益必须显著超过同等期限的平均无风险利率（银行存款/货币基金等基准），否则不算盈利",
     "account": "alpha",
 }
 
@@ -569,6 +569,8 @@ def _parse_injection(argv: list[str]) -> dict[str, Any]:
             params["max_goals"] = int(argv[i + 1]); i += 2
         elif argv[i] == "--scope" and i + 1 < len(argv):
             params["scope"] = argv[i + 1]; i += 2
+        elif argv[i] == "--no-scope":
+            params["no_scope"] = True; i += 1
         else:
             i += 1
     return params
@@ -840,12 +842,12 @@ def _cmd_events(params: dict[str, Any]) -> int:
 
 
 def _cmd_injection(params: dict[str, Any]) -> int:
-    """取上下文注入块（分层激活用）。"""
+    """取上下文注入块；身份未知时只列长期索引，不混入共享 default 工作集。"""
     budget_tokens = params.get("budget_tokens", 1500)
     max_goals = params.get("max_goals", 6)
     store = _build_store(strict_root=params.get("strict_root", False))
     result = store.injection(budget_tokens=budget_tokens, max_goals=max_goals,
-                             scope=_resolve_scope(params))
+                             scope=_resolve_scope(params), workset_known=not params.get("no_scope", False))
     _ok(result)
     return 0
 

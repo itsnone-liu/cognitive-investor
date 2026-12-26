@@ -78,34 +78,10 @@ def facts(metric: str | None = None, subject: str | None = None,
     return [dict(r) for r in rows]
 
 
-# 2026-12-21: 「资金面截止」只应看日频核心资金指标。
-# 全表 max(effective_at) 会被申万估值快照（sw_pe_static/sw_div_yield 等，
-# 每早抓一次、effective_at 记当日）顶到今天 —— 12-21 08:40 那一刻 ETF 份额/
-# 两融实际只到 12-18，但 health 报告 capital_data_through=2026-12-21，alpha 的盘前
-# 报告就写了「资金面 12/21 ✅ 新鲜」。这是把「有数据」错当成「核心数据新鲜」。
-_CORE_DAILY_METRICS = (
-    "etf_total_shares", "etf_nav", "margin_fin_balance", "margin_total_balance",
-    "sf_main_net", "sw_close", "index_close",
-)
-
-
 def latest_available_through() -> str:
-    placeholders = ",".join("?" for _ in _CORE_DAILY_METRICS)
     with _conn() as conn:
-        row = conn.execute(
-            f"SELECT MAX(effective_at) m FROM fact_observation WHERE metric IN ({placeholders})",
-            _CORE_DAILY_METRICS).fetchone()
+        row = conn.execute("SELECT MAX(effective_at) m FROM fact_observation").fetchone()
     return row["m"] or ""
-
-
-def core_metric_dates() -> dict:
-    """各核心日频指标的 max(effective_at)，给 health/alpha 分项看新鲜度。"""
-    placeholders = ",".join("?" for _ in _CORE_DAILY_METRICS)
-    with _conn() as conn:
-        rows = conn.execute(
-            f"SELECT metric, MAX(effective_at) d FROM fact_observation "
-            f"WHERE metric IN ({placeholders}) GROUP BY metric", _CORE_DAILY_METRICS).fetchall()
-    return {r["metric"]: r["d"] for r in rows}
 
 
 def _days_since(iso_date: str) -> int | None:

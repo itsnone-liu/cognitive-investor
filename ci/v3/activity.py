@@ -56,28 +56,35 @@ class WakeIntent:
     continuation: str = "continue"
     run_id: str = ""
     created_at: str = ""
+    intent_id: str = ""
+    kind: str = "research"
 
     @classmethod
     def make(cls, *, wake_at: str = "", reason: str = "",
                continuation: str = "continue", run_id: str = "",
-               delay_seconds: int | None = None) -> "WakeIntent":
+               delay_seconds: int | None = None, intent_id: str = "",
+               kind: str = "research") -> "WakeIntent":
         """造一个意图。`delay_seconds` 是**相对延迟**（比绝对时间好用）。
 
         ⚠️ 时区：本地时间（Asia/Shanghai），带偏移量存，
-        避免跨时区/夏令时算错。
+        避免跨时区/夏令时算错。routine 是局部履约，不决定根层面的休止。
         """
+        if kind not in ("routine", "research", "global"):
+            raise ValueError("kind 只能是 routine / research / global")
         if continuation not in CONTINUATIONS:
             raise ValueError(f"continuation 只能是 {CONTINUATIONS}")
         now = datetime.now().astimezone()
         if not wake_at and delay_seconds is not None:
             wake_at = (now + timedelta(seconds=delay_seconds)).isoformat()
         return cls(wake_at=wake_at, reason=reason, continuation=continuation,
-                   run_id=run_id, created_at=now.isoformat(timespec="seconds"))
+                   run_id=run_id, created_at=now.isoformat(timespec="seconds"),
+                   intent_id=intent_id or ("wi_" + uuid.uuid4().hex[:12]), kind=kind)
 
     def to_dict(self) -> dict[str, Any]:
         return {"wake_at": self.wake_at, "reason": self.reason,
                 "continuation": self.continuation, "run_id": self.run_id,
-                "created_at": self.created_at}
+                "created_at": self.created_at, "intent_id": self.intent_id,
+                "kind": self.kind}
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> "WakeIntent":
@@ -85,7 +92,10 @@ class WakeIntent:
                    reason=str(data.get("reason") or ""),
                    continuation=str(data.get("continuation") or "continue"),
                    run_id=str(data.get("run_id") or ""),
-                   created_at=str(data.get("created_at") or ""))
+                   created_at=str(data.get("created_at") or ""),
+                   intent_id=str(data.get("intent_id") or ""),
+                   kind=("routine" if data.get("kind") == "legacy" or str(data.get("intent_id") or "").startswith("legacy-")
+                         else str(data.get("kind") or "research")))
 
     def due(self, now: datetime | None = None) -> bool:
         """到了唤醒时间吗。
@@ -192,6 +202,10 @@ class ActivityStore:
     @property
     def wake_path(self) -> Path:
         return self.dir / "next_wake.json"
+
+    @property
+    def intents_path(self) -> Path:
+        return self.dir / "wake_intents.json"
 
     @property
     def checkpoint_path(self) -> Path:
@@ -378,6 +392,65 @@ class ActivityStore:
             self.wake_path.unlink()
         except OSError:
             pass
+    def load_intents(self) -> list[WakeIntent]:
+        """All independent appointments. Legacy next_wake remains readable."""
+        if not self.intents_path.exists():
+            old = self.load_wake()
+            if old is not None and old.is_valid():
+                old.intent_id = "legacy-" + old.created_at
+                old.kind = old.kind or "routine"
+                return [old]
+            return []
+        try:
+            rows = json.loads(self.intents_path.read_text(encoding="utf-8-sig"))
+            if isinstance(rows, dict):
+                rows = [rows]
+            if not isinstance(rows, list):
+                return []
+            parsed = [WakeIntent.from_dict(r) for r in rows if isinstance(r, dict)]
+            changed = False
+            for old in parsed:
+                if not old.intent_id:
+                    old.intent_id = "wi_" + uuid.uuid4().hex[:12]
+                    changed = True
+                if not old.kind:
+                    old.kind = "research"
+                    changed = True
+            if changed and parsed:
+                self.save_intents(parsed)
+            return parsed
+        except (OSError, ValueError, TypeError):
+            return []
+
+    def save_intents(self, intents: list[WakeIntent]) -> None:
+        atomic_write(self.intents_path, json.dumps(
+            [i.to_dict() for i in intents if i.is_valid()], ensure_ascii=False, indent=2))
+
+    def upsert_intent(self, intent: WakeIntent) -> WakeIntent:
+        rows = self.load_intents()
+        if not intent.intent_id:
+            intent = WakeIntent.from_dict({**intent.to_dict(), "intent_id": "wi_" + uuid.uuid4().hex[:12]})
+        row = next((i for i in rows if i.intent_id == intent.intent_id), None)
+        if row:
+            rows[rows.index(row)] = intent
+        else:
+            rows.append(intent)
+        # Persist all old appointments before removing the legacy single file.
+        self.save_intents(rows)
+        if self.wake_path.exists():
+            self.clear_wake()
+        return intent
+
+    def remove_intent(self, intent_id: str, *, wake_at: str = "") -> bool:
+        rows = self.load_intents()
+        found = next((i for i in rows if i.intent_id == intent_id), None)
+        if found is None or (wake_at and found.wake_at != wake_at):
+            return False
+        rows.remove(found)
+        self.save_intents(rows)
+        if intent_id.startswith("legacy-"):
+            self.clear_wake()
+        return True
 
     # ---------------- 交接 ----------------
 
@@ -433,7 +506,9 @@ class RunController:
         return intent if intent.due(now) else None
 
     def decide(self, *, now: datetime | None = None,
-               fallback_minutes: int = 0) -> dict[str, Any]:
+               fallback_minutes: int = 0,
+               max_sleep_minutes: int = 0,
+               budget_remaining: float = 0) -> dict[str, Any]:
         """**该不该现在开始一次认知活动**？
 
         ⚠️ 三种情形：
@@ -457,16 +532,76 @@ class RunController:
                     "events": events,
                     "continuation": "resume"}
 
-        # ① 有到期意图 ⇒ 启动（不审批时间与理由）
-        if intent is not None and intent.is_valid() and intent.due(moment):
+        intents = self.store.load_intents()
+        due_intents = sorted((i for i in intents if i.is_valid() and i.due(moment)),
+                             key=lambda i: i.wake_at)
+        if due_intents:
+            chosen = due_intents[0]
+            return {"start": True, "reason": "wake_intent_due",
+                    "intent": chosen.to_dict(), "intent_id": chosen.intent_id,
+                    "kind": chosen.kind, "due_intents": len(due_intents),
+                    "due_intents_list": [i.to_dict() for i in due_intents],
+                    "continuation": chosen.continuation}
+
+        # ① 有到期意图 ⇒ 启动（不审批时间与理由）——legacy only if no new log
+        if not intents and intent is not None and intent.is_valid() and intent.due(moment):
             return {"start": True, "reason": "wake_intent_due",
                     "intent": intent.to_dict(),
                     "continuation": intent.continuation}
 
-        # ② 有意图但没到期 ⇒ 不启动
-        if intent is not None and intent.is_valid():
+        # ② 有意图但没到期
+        #    ⚠️ 2026-12-14 用户要求：额度没耗尽就不该长期闲着。
+        #    给"自己排的睡眠"设上限；超上限且当日额度还有剩余 ⇒ 提前唤醒。
+        #    额度耗尽后照旧尊重意图（没额度就不该空转）。
+        if intents or (intent is not None and intent.is_valid()):
+            if not intents or not any(i.is_valid() for i in intents):
+                intents = [intent] if intent is not None and intent.is_valid() else []
+            if max_sleep_minutes > 0 and budget_remaining > 0:
+                # ⚠️ 2026-12-15 修：先看"距上次唤醒多久"。
+                # 没有这个冷却，max_sleep 会在每轮结束后立刻再次触发
+                # ⇒ 变成每分钟一轮的空转（实测 7 小时 171 轮、62M token）。
+                run = self.store.load_run()
+                last = getattr(run, "last_wake_at", "") if run else ""
+                age_min = None
+                if last:
+                    try:
+                        prev = datetime.fromisoformat(str(last))
+                        if prev.tzinfo is not None and moment.tzinfo is None:
+                            prev = prev.astimezone().replace(tzinfo=None)
+                        elif moment.tzinfo is not None and prev.tzinfo is None:
+                            prev = prev.replace(tzinfo=moment.tzinfo)
+                        age_min = (moment - prev).total_seconds() / 60.0
+                    except ValueError:
+                        age_min = None
+                if age_min is None or age_min >= max_sleep_minutes:
+                    root_wake = [i for i in intents if i.kind in ("research", "global")]
+                    selected = min(root_wake, key=lambda i: i.wake_at) if root_wake else None
+                    if selected is None:
+                        return {"start": True, "reason": "root_review",
+                                "sleep_minutes": round(age_min or 0.0, 1),
+                                "continuation": "new_session"}
+                    try:
+                        when = datetime.fromisoformat(str(selected.wake_at))
+                        if when.tzinfo is not None and moment.tzinfo is None:
+                            when = when.astimezone().replace(tzinfo=None)
+                        elif moment.tzinfo is not None and when.tzinfo is None:
+                            when = when.replace(tzinfo=moment.tzinfo)
+                        sleep_min = (when - moment).total_seconds() / 60.0
+                    except ValueError:
+                        sleep_min = 0.0
+                    if sleep_min > max_sleep_minutes:
+                        return {"start": True, "reason": "max_sleep",
+                                "intent": selected.to_dict(), "intent_id": selected.intent_id,
+                                "sleep_minutes": round(sleep_min, 1),
+                                "continuation": "new_session"}
+                else:
+                    return {"start": False, "reason": "max_sleep_cooldown",
+                            "age_minutes": round(age_min, 1),
+                            "cooldown_minutes": max_sleep_minutes}
+            upcoming = sorted(intents, key=lambda i: i.wake_at)
             return {"start": False, "reason": "wake_intent_not_due",
-                    "wake_at": intent.wake_at}
+                    "wake_at": upcoming[0].wake_at if upcoming else intent.wake_at,
+                    "intent_id": upcoming[0].intent_id if upcoming else ""}
 
         # ③ 没意图 ⇒ 正常启动（Alpha 没说要等，那就照常干活）
         #    ⚠️ `fallback_minutes` 是**保底间隔**：它限制的是

@@ -2,6 +2,80 @@
 
 改实验条件（模型、费率、仓位上限、判定规则、数据目录）必须在这里留痕，否则历史不可比。
 
+## 2026-12-26 现金管理腿：现金等价物豁免单票/总仓上限（用户裁定 A，**本地暂存、未部署生产**）
+
+用户 2026-12-26 00:37 回复 `aq_00c3b5331d`：「授权 aq_00c3b5331d 同意，选 A」。
+A = 把货币/短债 ETF 列为「现金等价物」、豁免 15% 单票上限，由 alpha 把闲置现金
+停放到 `sh511360`（首选：累积型、无除息表）或 `sh511880`（年末分红，需除息入账）。
+决定的完整记录见 Alpha 工作区 `research/2026-12-26-cash-management-decision-A.md`。
+
+- `config/trading-policy.yaml` 新增 `cash_management` 段（enabled/instruments/
+  exempt_from_position_cap/exempt_from_gross_cap/max_nav_pct=1.0）；
+  `ci/v3/trading_policy.py` 新增 `TradingPolicy.cash_management`。
+- `ci/broker/paper.py`：`Broker.__init__` 读取 policy 的 cash_management；
+  `Broker.execute()` 的买入校验对白名单代码跳过 `position_limit` / `gross_limit`
+  （其持仓也不计入风险 gross），另加 `cash_management_limit`（≤ max_nav_pct·NAV）；
+  新增 `Broker.cash_management()` 只读视图；代码归一化为 6 位（接受 sh/sz/bj 前缀）。
+  没有 policy 或 `enabled: false` 时行为与原来逐位一致（所有原有测试不变）。
+- `ci/v3/workspace.py` DEFAULT_CONFIG、`ci/agent/context.py`（账户块展示现金管理腿）。
+- `docs/v3/02-runtime-contract.md` §6 追加「现金管理腿」条款。
+- `tests/test_broker.py` 新增 5 项现金管理测试；`tests/test_v3_trading_policy.py`
+  新增 1 项政策-section 测试；broker + trading_policy + workspace 47 项全过。
+- **未改变**：0/1 权益门控、probe 规则与额度、非白名单订单的 15%/80% 上限、
+  佣金/滑点/印花税口径。**待办（生产）**：同步到 100.93.62.110 的
+  `/opt/cognitive-investor` 并接入订单通路（用户侧 (ii)）；落地后现金腿开始有
+  收益，影子账本按 A3 触发 E 重算（10% 核心约 0.69→0.59pp）。
+
+## 2026-12-25 试探仓口径改为「根指标包含 probe」（用户裁定 B，**本地暂存、未部署生产**）
+
+用户 2026-12-25 18:08 回复 `aq_ed8def165d`：「授权B和ii」。B = 改写
+`docs/v3/02-runtime-contract.md` §6 第 1 条（并同步修订第 4 条措辞），把 probe NAV
+纳入根指标 `net_NAV_CAGR`；ii = 由用户在生产侧部署并告知核对方式。决定的完整记录见
+Alpha 工作区 `research/2026-12-25-probe-accounting-decision-B.md`。
+
+- `docs/v3/02-runtime-contract.md` §6 第 1、4 条：试探单记入 `account_id='alpha'`
+  并打 `is_probe=1` 标记；根指标按 `alpha` 账户 NAV 计算、**包含 probe**；
+  分账只作归因口径；原「主账户评价不受试探影响」废止；第 4 条改为「不改变主策略
+  的持仓判断、不计入主策略持仓与仓位上限」（否则与 probe 记入 alpha 自相矛盾）。
+- `config/trading-policy.yaml` `probe`、`ci/v3/workspace.py`
+  `DEFAULT_CONFIG["probe"]`：`account: alpha`、`tag: is_probe`、
+  `root_metric_includes_probe: true`；1%/5% 上限与 `min_lots: 1` 不变。
+- `ci/broker/paper.py`：`orders`/`fills` 新增 `is_probe` 列（老库 `_ensure_column`
+  自动补列，历史行默认 0）；`OrderRequest.is_probe`；`Broker.submit()` 对
+  `is_probe=True` 的单强制：`decision_id` 非空（预测绑定）、买入单笔 ≤1% NAV、
+  累计 probe 敞口（已成交 probe 净成本 + 未成交 probe 买单名义）≤5% NAV；
+  probe 买单不占主策略 15%/80% 仓位上限（§6.2）；`execute()` 把 `is_probe`
+  写入 `fills`。
+- `tests/test_broker.py`：新增 5 项 probe 测试（预测绑定、单笔/累计上限、
+  orders/fills 标记与 NAV 含 probe、不占主策略上限）。
+- **未改变**：§6 其余条款（1 手起、1%/5%、强制预测、主策略不动、失败样本入 A、
+  禁止绕过门控）、非 probe 订单的全部规则。**效果口径**：probe 上线后
+  `net_NAV_CAGR` 才会出现第一笔非零读数；量级上界约 0.1–0.5pp/年、20 笔
+  95% CI 约 ±1.08%/笔，短期读数主要是噪声。**待办（生产）**：同步到
+  100.93.62.110 的 `/opt/cognitive-investor`；生产尚无 `is_probe` 下单通路，
+  由用户选 (ii) 部署并告知核对方式。
+
+## 2026-12-25 模拟账户记现金分红（用户授权，**本地暂存、未部署生产**）
+
+用户 2026-12-25 08:28 回复「已授权分红记入模拟账」。会计口径：不复权价盯市 +
+除息日现金分红入账（不自动再投；忽略到账时滞与红利税；`avg_cost` 不变）。
+规则全文见 Alpha 工作区 `research/2026-12-25-dividend-accounting-decision.md`。
+
+- `ci/broker/paper.py`：新增 `dividends` 表（`UNIQUE(account_id,code,trade_date)`）
+  与 `Broker.credit_dividends()`（幂等）；`settle(..., dividends={code: dps})`
+  在估值前入账，`cash_ledger.kind='dividend'`、`ref='div:{code}:{ex_date}'`。
+  返回体新增 `dividends_credited`。
+- `ci/app.py`：`execute_pending(..., dividends=...)` 透传给 `settle`。
+- `tests/test_broker.py`：新增 `test_dividend_credited_on_ex_date_once`
+  （验除息日 NAV 连续、现金 +qty×dps、重复结算不重复入账）。
+- **未改变**：订单规则、T+1、费用、仓位上限、root 指标 `net_NAV_CAGR`、
+  alpha-probe 分账。**待办（生产）**：同步到 100.93.62.110 的
+  `/opt/cognitive-investor`；生产 `execute_pending` 调用方需按日传入除息表
+  （目前只有 510300 的 F10 分红表，需接网关或本地日历）；部署后用重放/实际
+  除息日对账。
+- 说明：本机仓库副本截至 2026-12-10；生产 V1 是否另有分红处理待确认，
+  本改动只在本机暂存，未在生产生效。
+
 ## 2026-12-10 系统 A 第一阶段结案（转入生产观察）
 
 **这不是实验条件变更**，是**阶段结案** —— 但它改变了"记忆体系由谁提供"，

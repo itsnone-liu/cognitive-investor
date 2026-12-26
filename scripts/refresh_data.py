@@ -43,6 +43,12 @@ runner = JobRunner(f"sqlite:///{{db}}", root / "data" / "raw")
 key = lambda n: f"{{n}}:{{dt.date.today().isoformat()}}"
 
 # 1) 当日快照
+# 2026-12-14：快照只有单条 item（"latest"），JobRunner 的游标是 "latest"，
+# 当天重跑会因 todo 为空而 ok=0（看起来 succeeded 其实没写）。每次先把游标清空。
+_conn0 = sqlite3.connect(db)
+_conn0.execute("update job_run set cursor='' where job_key=?", (key("em.flow_snapshot"),))
+_conn0.commit()
+_conn0.close()
 s = runner.run(EMSectorFlowSnapshotAdapter(), job_key=key("em.flow_snapshot"))
 print("[em] snapshot:", s.get("status"), s.get("writes"))
 
@@ -58,6 +64,8 @@ if boards:
     print("[em] history:", s2.get("status"), s2.get("writes"))
 """
     print("[refresh] EM sector flow (snapshot + history)", flush=True)
+    # 2026-12-14：东财 push2* 对 WARP/本机直连返回 502（中国出口正常），
+    # 由 ci-egress.sh 统一选国内出口（mingt → 汤圆 SOCKS → WARP），这里不再剥代理。
     proc = subprocess.run([PY, "-c", code], cwd=str(CAPOBS), capture_output=True,
                           text=True, timeout=3600)
     for line in (proc.stdout or "").splitlines()[-10:]:

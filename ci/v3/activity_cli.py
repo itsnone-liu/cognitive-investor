@@ -31,20 +31,28 @@ def _out(obj: dict) -> int:
 
 
 def _cmd_sleep(args, store) -> int:
-    """安排下一次醒来（Alpha 自己的决定，Runtime 不审批）。"""
+    """Append/update an independent appointment, never overwrite unrelated ones."""
+    old = next((i for i in store.load_intents() if i.intent_id == args.intent_id), None)
     intent = WakeIntent.make(
-        wake_at=args.at,
-        delay_seconds=args.delay_seconds,
-        reason=args.reason,
-        continuation=args.continuation,
+        wake_at=args.at or (old.wake_at if old else ""), delay_seconds=args.delay_seconds,
+        reason=args.reason or (old.reason if old else ""), continuation=args.continuation,
+        intent_id=args.intent_id, kind=args.kind or (old.kind if old else "research"),
+        run_id=args.run_id or (old.run_id if old else ""),
     )
-    store.save_wake(intent)
-    return _out({"ok": True, "intent": intent.to_dict()})
+    store.upsert_intent(intent)
+    return _out({"ok": True, "intent": intent.to_dict(),
+                 "intents": len(store.load_intents())})
 
 
 def _cmd_wake_now(args, store) -> int:
+    if args.id:
+        ok = store.remove_intent(args.id)
+        return _out({"ok": ok, "cancelled": args.id})
     store.clear_wake()
-    return _out({"ok": True, "cancelled": True})
+    # Explicit global cancellation is separate from clearing the legacy file.
+    rows = store.load_intents()
+    store.save_intents([])
+    return _out({"ok": True, "cancelled": len(rows), "global_cancelled": True})
 
 
 def _cmd_status(args, store) -> int:
@@ -54,6 +62,7 @@ def _cmd_status(args, store) -> int:
         "ok": True,
         "run": run.to_dict() if run else None,
         "wake_intent": wake.to_dict() if wake else None,
+        "intents": [i.to_dict() for i in store.load_intents()],
     })
 
 
@@ -155,8 +164,14 @@ def main(argv: list[str] | None = None) -> int:
     sp.add_argument("--delay-seconds", type=float, default=0.0)
     sp.add_argument("--reason", default="")
     sp.add_argument("--continuation", default="new_session")
+    sp.add_argument("--kind", choices=["routine", "research", "global"], default="")
+    sp.add_argument("--id", dest="intent_id", default="")
+    sp.add_argument("--run-id", default="")
+    sp.add_argument("--labels", default="")
 
-    sub.add_parser("wake-now")
+    wn = sub.add_parser("wake-now")
+    wn.add_argument("--id", default="")
+    sub.add_parser("intents")
     sub.add_parser("status")
     sub.add_parser("end")
 
@@ -187,6 +202,7 @@ def main(argv: list[str] | None = None) -> int:
     handlers = {
         "sleep": _cmd_sleep,
         "wake-now": _cmd_wake_now,
+        "intents": lambda a, st: _out({"ok": True, "intents": [i.to_dict() for i in st.load_intents()]}),
         "status": _cmd_status,
         "handoff": _cmd_handoff,
         "end": _cmd_end,

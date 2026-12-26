@@ -541,7 +541,7 @@ class GoalStore:
 
     # ---------------- 注入 ----------------
     def injection(self, *, budget_tokens: int = 1500, max_goals: int = 6,
-                 scope: str = "") -> dict:
+                 scope: str = "", workset_known: bool = True) -> dict:
         """把根目标 + 当前激活分支压进上下文（默认 ≤1.5k token）。
 
         没有激活目标时**就是只有根目标**——空不是缺陷，"今天没有值得推进的目标"
@@ -583,6 +583,8 @@ class GoalStore:
         # ⚠️ ③ 为空是**正常状态**：不代表没有长期目标，只代表这次没选。
         active = self.goals(status="active")
         active_ids = {g["id"] for g in active}
+        candidates = self.goals(status="proposed")
+        visible = active + candidates
         # 先按"有父在活跃集合中"排（自上而下），保证注入的是主干而不是散点
         roots_first = sorted(active, key=lambda g: (
             0 if not [p for p in (g["parent_ids"] or []) if p in active_ids] else 1,
@@ -595,7 +597,7 @@ class GoalStore:
         #    原来先注入"长期有效"，长期目标一多就把预算占满，
         #    **当前激活的目标反而进不去**（次序颠倒）。
         #    ⇒ 现在：先给激活段留预算，长期有效段用剩下的。
-        act = self.activated(limit=max_goals, scope=scope)
+        act = self.activated(limit=max_goals, scope=scope) if workset_known else []
         act_lines = ["## 当前激活（这次认知活动在关注）"]
         act_shown = 0
         act_used = 0
@@ -609,15 +611,17 @@ class GoalStore:
             used += cost
             act_used += cost
             act_shown += 1
-        if act_shown == 0:
+        if not workset_known:
+            act_lines.append("- （当前工作集未知；根目标仍有效，可用 goal_list 查看研究方向）")
+        if act_shown == 0 and workset_known:
             act_lines.append("- （本次没有特别关注的目标；这不是缺陷——"
                              "可以推进下面的长期目标，也可以直接探索新方向，"
                              "或者判断现在没有值得做的事）")
         activated_text = "\n".join(act_lines)
 
         # ③ 长期有效（用激活段剩下的预算）
-        standing_lines = ["## 长期有效的目标（值得推进，但这次未必处理）"]
-        for g in roots_first:
+        standing_lines = ["## 目标目录（选择之一；允许并行、暂缓、修订、合并、退役；未列入目录的方向也可以探索）"]
+        for g in roots_first + [g for g in candidates if g["id"] not in {a["id"] for a in active}]:
             indent = "  " * len([p for p in (g["parent_ids"] or []) if p in active_ids])
             block = (f"{indent}- [{g['id']}] {g['title']}｜为什么：{_clip(g['why_contributes'], 60)}"
                      f"｜退条件：{_clip(g['falsifier_or_retire'], 40)}")
@@ -628,8 +632,9 @@ class GoalStore:
             used += cost
             shown += 1
             shown_ids.append(g["id"])
+        standing_lines.append("- （还有未穷举的状态与方向；可用 goal_list 浏览全部；空闲处可探索、等待或重看旧判断，不是必须填满）")
         if not shown:
-            standing_lines.append("- （当前没有长期有效的目标；根目标始终在上面——"
+            standing_lines.append("- （目录目前为空；根目标始终在上面——"
                                   "这恰恰是重新思考方向的时候："
                                   "可以从根目标出发提出新方向，"
                                   "也可以判断现在没有值得做的事）")

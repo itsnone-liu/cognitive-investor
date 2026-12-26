@@ -50,6 +50,9 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--fallback-minutes", type=int, default=1440,
                     help="保底唤醒间隔（分钟）。默认 1440 = 24 小时。"
                          "0 = 禁用保底（只有 Alpha 自己安排的唤醒才生效）")
+    ap.add_argument("--max-sleep-minutes", type=int,
+                    default=int(os.environ.get("CI_MAX_SLEEP_MIN", "30")),
+                    help="额度未耗尽时单次自主休眠上限（分钟）")
     ap.add_argument("--wake-script", default=str(ROOT / "scripts" / "v3_wake_run.py"),
                     help="到期时调用哪个唤醒脚本")
     ap.add_argument("--dry-run", action="store_true",
@@ -69,8 +72,38 @@ def main(argv: list[str] | None = None) -> int:
 
     store = ActivityStore(activity_dir)
     ctl = RunController(store)
+
+    # ── 每天自动建额度池（2026-12-14 用户要求）───────────────────
+    # 不能等"唤醒发生了"才建：跨日后检查器先看到 limit=0，就永远不唤醒。
+    budget_db = ""
+    for i, a in enumerate(args.extra_wake_args):
+        if a == "--budget-db" and i + 1 < len(args.extra_wake_args):
+            budget_db = args.extra_wake_args[i + 1]
+    budget_db = budget_db or os.environ.get("CI_BUDGET_DB", "")
+    remaining = 0.0
+    if budget_db:
+        try:
+            import yaml
+            from ci.v3.budget import BudgetGateway
+            _root = os.environ.get("DSH_V3_ROOT", "")
+            _cfg = (Path(_root) / "config" / "v3.yaml") if _root else None
+            pools = {}
+            if _cfg and _cfg.exists():
+                pools = ((yaml.safe_load(_cfg.read_text(encoding="utf-8")) or {})
+                         .get("budget") or {}).get("pools") or {}
+            day = datetime.now().date().isoformat()
+            gw = BudgetGateway(budget_db)
+            if pools:
+                gw.ensure_day(day, pools)
+            spent, held = gw.used(day, "default")
+            remaining = max(0.0, gw.limit(day, "default") - spent - held)
+        except Exception:                     # noqa: BLE001
+            remaining = 0.0
+
     decision = ctl.decide(now=datetime.now(),
-                          fallback_minutes=args.fallback_minutes)
+                          fallback_minutes=args.fallback_minutes,
+                          max_sleep_minutes=args.max_sleep_minutes,
+                          budget_remaining=remaining)
 
     if not decision.get("start"):
         # ⚠️ **不启动任何认知活动**——这只是"看了一下"。
@@ -95,7 +128,8 @@ def main(argv: list[str] | None = None) -> int:
     #    ⇒ 回合直接失败（rc=1）。
     wake_args = [sys.executable, args.wake_script,
                  "--activity-dir", activity_dir,
-                 "--fallback-minutes", str(args.fallback_minutes)]
+                 "--fallback-minutes", str(args.fallback_minutes),
+                 "--max-sleep-minutes", str(args.max_sleep_minutes)]
     for extra in args.extra_wake_args:
         wake_args.append(extra)
     # ⚠️ **不要用 text=True**（2026-12-13 实测踩到）：
