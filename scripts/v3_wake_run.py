@@ -150,6 +150,53 @@ def _newest_session_id(dsh_home: str) -> str:
     return newest
 
 
+def _round_budget_denied(result: dict[str, Any], log_path: Path | None = None) -> bool:
+    """回合是否因当日预算拒绝而失败（预算耗尽不空转的判断依据）。
+
+    budget-gate 在预留被拒时抛 `预算拒绝：本次请求未发出…` 并标 `budgetExceeded`；
+    子进程（DSH）把这段错误写进 stdout/stderr（已由 _run_round 落进 log 文件）。
+    """
+    blob = ""
+    try:
+        if log_path is not None and Path(log_path).exists():
+            blob = Path(log_path).read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        blob = ""
+    blob += "\n" + str(result.get("stdout_tail") or "")
+    return ("预算拒绝" in blob) or ("budgetExceeded" in blob) or ("budget_exceeded" in blob)
+
+
+def _backoff_path(activity_dir: str) -> Path:
+    return Path(activity_dir) / "wake_backoff.json"
+
+
+def _session_id_from_json_log(log_path: str | Path) -> str:
+    """从 `--json` 模式的 stdout 里取本次 sessionId（首行 `type=="session"`）。
+
+    依据（dsh-headless `lib/json-stream-*.js`）：`--json` 第一行写
+    `{"type":"session","sessionId":"session-...","cwd":...}`，
+    新建与 `--session-id` 采纳同一路径；默认（非 json）模式不打印。
+    """
+    try:
+        text = Path(log_path).read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return ""
+    i = text.find("--- stdout ---")
+    j = text.find("--- stderr ---", i if i >= 0 else 0)
+    blob = text[i + len("--- stdout ---"):j] if i >= 0 and j > i else text
+    for line in blob.splitlines():
+        line = line.strip()
+        if not line.startswith("{"):
+            continue
+        try:
+            obj = json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(obj, dict) and obj.get("type") == "session" and obj.get("sessionId"):
+            return str(obj["sessionId"])
+    return ""
+
+
 def _budget_day(offset_hours: int) -> str:
     """账本日（本地日历日，与 budget-gate 的 dayOffsetHours 一致）。"""
     from datetime import datetime, timedelta, timezone
@@ -261,6 +308,9 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--log", default="")
     ap.add_argument("--release-token", default="",
                     help="只放锁不唤醒（配合 --status 用）")
+    ap.add_argument("--budget-backoff-minutes", type=int,
+                    default=int(os.environ.get("CI_BUDGET_BACKOFF_MIN", "30")),
+                    help="因预算拒绝失败后的冷却分钟数（期内不调模型；预算池有余额则解除）")
     ap.add_argument("--no-reap", action="store_true",
                     help="不回收陈旧 held 预留（默认每次唤醒前回收）")
     args = ap.parse_args(argv)
@@ -408,6 +458,32 @@ def main(argv: list[str] | None = None) -> int:
         print(json.dumps({"run_state_error": str(exc)},
                          ensure_ascii=False), file=sys.stderr)
 
+    # ── 0.55 预算拒绝退避：同一批未交付事件不在预算耗尽时空转 ──
+    # 实测（boris 2026-12-26 07:00–09:00）：预算池见底后，未消费事件让同一批
+    # 事件每 5 分钟换一轮失败（24 轮），每轮都起 DSH、读上下文、被拒。
+    # 设定：因「预算拒绝」失败 ⇒ 写一条冷却记录（默认 30 分钟，可配）；
+    # 冷却期内只做锁/状态检查并打印退避原因，不调模型；预算池有余额或跨日即解除。
+    _backoff = None
+    try:
+        _bpath = _backoff_path(args.activity_dir)
+        if _bpath.exists():
+            _bdata = json.loads(_bpath.read_text(encoding="utf-8"))
+            _until = str(_bdata.get("until") or "")
+            if _until:
+                _until_dt = datetime.fromisoformat(_until)
+                if _until_dt.tzinfo is not None:
+                    _until_dt = _until_dt.astimezone().replace(tzinfo=None)
+                # 只认同一天写下的冷却记录（跨日 ⇒ 新额度，自动解除）。
+                if datetime.now() < _until_dt and str(_bdata.get("day") or "") == day:
+                    _backoff = _bdata
+    except Exception as exc:                       # noqa: BLE001
+        print(json.dumps({"backoff_error": str(exc)}, ensure_ascii=False), file=sys.stderr)
+
+    if _backoff is not None and not args.ignore_wake_intent:
+        print(json.dumps({"woke": False, "reason": "budget_backoff",
+                          "backoff": _backoff}, ensure_ascii=False))
+        return 0
+
     gate = WakeGate(
         goals_db=goals_db, budget_db=budget_db, lock_path=lock_path,
         root_goal=_load_root_goal(args.root_goal_file),
@@ -548,8 +624,11 @@ def main(argv: list[str] | None = None) -> int:
     except Exception as exc:                    # noqa: BLE001
         print(json.dumps({"run_prewrite_error": str(exc)},
                          ensure_ascii=False), file=sys.stderr)
+    _want_json_sid = not session_id   # 新会话：让 DSH 首行报出本次 sessionId（可核验）
     if session_id:
         cmd += ["--session-id", session_id]
+    if _want_json_sid:
+        cmd.append("--json")
     _occasion = []
     for _i in _occasion_intents:
         _occasion.append("- [" + str(_i.get("kind") or "research") + "] " + str(_i.get("reason") or "（没有指定主题；这是重新审视方向的机会）"))
@@ -582,11 +661,49 @@ def main(argv: list[str] | None = None) -> int:
         #    用 token 放（take_over 保留了 token）。
         gate.release(token)
 
+    # ── 2.4 本次 Session id（可核验来源）──────────────────────
+    #    新会话（未传 --session-id）时命令带 `--json`；DSH 首行 `type=="session"`
+    #    的 sessionId 就是本次实际会话（dsh-headless json-stream）。
+    #    取不到才退回按 mtime 扫描（并显式告警，不静默绑错）。
+    _sid, _sid_src = "", "none"
+    try:
+        _home_r = args.dsh_home or os.environ.get("DSH_HOME", "")
+        if session_id:
+            _sid, _sid_src = session_id, "explicit"
+        if not _sid and _want_json_sid:
+            _sid = _session_id_from_json_log(result.get("log") or "")
+            if _sid:
+                _sid_src = "stdout-json"
+        if not _sid:
+            _sid = _newest_session_id(_home_r)
+            if _sid:
+                _sid_src = "scan-newest"
+                print(json.dumps({"session_id_warning":
+                                  "未从 --json 取到本次 sessionId，退回按 mtime 扫描（可能绑错）"},
+                                 ensure_ascii=False), file=sys.stderr)
+    except Exception as exc:                    # noqa: BLE001
+        print(json.dumps({"session_id_error": str(exc)}, ensure_ascii=False), file=sys.stderr)
+
     # ── 2.5 确认交付 ⇒ 标记事件已消费 ─────────────────────
     #    ⚠️ **只有回合成功（rc=0）才消费**：
     #    回合失败 ⇒ 消息**保留**，下一轮还能看到（不丢用户的话）。
     #    ⇒ 这就是"接续 → 入上下文 → 确认 → 消费"里的最后一步。
     _round_ok = (result.get("rc") == 0)
+    try:
+        _bpath2 = _backoff_path(args.activity_dir)
+        if _round_ok:
+            if _bpath2.exists():
+                _bpath2.unlink()
+        elif _round_budget_denied(result, Path(result.get("log") or "")):
+            from datetime import timedelta
+            _mins = max(1, int(args.budget_backoff_minutes))
+            _rec = {"until": (datetime.now() + timedelta(minutes=_mins)).isoformat(timespec="seconds"),
+                    "minutes": _mins, "reason": "budget_denied", "day": day,
+                    "at": datetime.now().isoformat(timespec="seconds")}
+            _bpath2.write_text(json.dumps(_rec, ensure_ascii=False, indent=2), encoding="utf-8")
+            print(json.dumps({"budget_backoff_set": _rec}, ensure_ascii=False), file=sys.stderr)
+    except Exception as exc:                       # noqa: BLE001
+        print(json.dumps({"backoff_set_error": str(exc)}, ensure_ascii=False), file=sys.stderr)
     if _round_ok:
         try:
             from ci.v3.activity import ActivityStore as _AS4, WakeIntent as _WI4
@@ -629,6 +746,7 @@ def main(argv: list[str] | None = None) -> int:
     try:
         _rec = {
             "at": datetime.now().isoformat(timespec="seconds"),
+            "session_id_source": _sid_src,
             "trigger": _trigger,
             "run_id": run_id,
             "session_id": session_id,
@@ -661,8 +779,6 @@ def main(argv: list[str] | None = None) -> int:
         #    Runtime 事先不知道。
         # ⚠️ `--dsh-home` 没传时**回落��环境变量**——
         #    否则 Session id 永远取不到（DSH_HOME 是 DSH 真正用的家目录）。
-        _home = args.dsh_home or os.environ.get("DSH_HOME", "")
-        _sid = session_id or _newest_session_id(_home)
         _after = _st2.load_run()
         _explicit_end = bool(_after and _after.run_id in (_run_id, "") and _after.status == "ended" and _after.note == "ended by alpha")
         if _explicit_end:
